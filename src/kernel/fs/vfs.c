@@ -3,6 +3,7 @@
 #include <string.h>
 #include "sched/process.h"
 #include "drivers/klog.h"
+#include "fs/devfs.h"
 #include <stdio.h>
 #include <errno.h>
 
@@ -11,6 +12,8 @@
 typedef struct {
     char path[VFS_MAX_PATH];
     size_t path_len;
+    char source[64];
+    char fstype[32];
     vfs_node_t *fs_root;
 } vfs_mount_entry_t;
 
@@ -18,6 +21,8 @@ static vfs_mount_entry_t s_mounts[MAX_MOUNTS];
 static size_t s_mount_count = 0;
 vfs_node_t *s_root_node = NULL;
 
+static char s_root_source[64] = "rootfs";
+static char s_root_fstype[32] = "ext2";
 
 
 void path_canonicalize(char *path) {
@@ -75,15 +80,24 @@ void vfs_init(void) {
     s_root_node->parent = s_root_node;
 }
 
-int vfs_mount(const char *path, vfs_node_t *fs_root) {
-    if (!path || !fs_root || s_mount_count >= MAX_MOUNTS) return -1;
+int vfs_mount_ex(const char *source, const char *path, const char *fstype, vfs_node_t *fs_root) {
+    if (!path || !fs_root) return -1;
+
+    const char *src = (source && source[0]) ? source : "none";
+    const char *fs  = (fstype && fstype[0]) ? fstype : "unknown";
 
     /* Normalize root */
     if (strcmp(path, "/") == 0) {
         s_root_node = fs_root;
         s_root_node->parent = s_root_node;
+        strncpy(s_root_source, src, sizeof(s_root_source) - 1);
+        s_root_source[sizeof(s_root_source) - 1] = '\0';
+        strncpy(s_root_fstype, fs, sizeof(s_root_fstype) - 1);
+        s_root_fstype[sizeof(s_root_fstype) - 1] = '\0';
         return 0;
     }
+
+    if (s_mount_count >= MAX_MOUNTS) return -1;
 
     /* Strip any trailing slashes from mount path */
     char clean_path[VFS_MAX_PATH];
@@ -94,13 +108,77 @@ int vfs_mount(const char *path, vfs_node_t *fs_root) {
         clean_path[--len] = '\0';
     }
 
-    strncpy(s_mounts[s_mount_count].path, clean_path, VFS_MAX_PATH - 1);
-    s_mounts[s_mount_count].path[VFS_MAX_PATH - 1] = '\0';
-    s_mounts[s_mount_count].path_len = len;
-    s_mounts[s_mount_count].fs_root = fs_root;
+    /* Update existing entry if remounting on the same path */
+    size_t slot = s_mount_count;
+    for (size_t i = 0; i < s_mount_count; i++) {
+        if (strcmp(s_mounts[i].path, clean_path) == 0) {
+            slot = i;
+            break;
+        }
+    }
+
+    strncpy(s_mounts[slot].path, clean_path, VFS_MAX_PATH - 1);
+    s_mounts[slot].path[VFS_MAX_PATH - 1] = '\0';
+    s_mounts[slot].path_len = len;
+
+    strncpy(s_mounts[slot].source, src, sizeof(s_mounts[slot].source) - 1);
+    s_mounts[slot].source[sizeof(s_mounts[slot].source) - 1] = '\0';
+
+    strncpy(s_mounts[slot].fstype, fs, sizeof(s_mounts[slot].fstype) - 1);
+    s_mounts[slot].fstype[sizeof(s_mounts[slot].fstype) - 1] = '\0';
+
+    s_mounts[slot].fs_root = fs_root;
     if (fs_root && !fs_root->parent) fs_root->parent = s_root_node;
-    s_mount_count++;
+
+    if (slot == s_mount_count) {
+        s_mount_count++;
+    }
     return 0;
+}
+
+/* Keep existing vfs_mount() signature working with sensible defaults */
+int vfs_mount(const char *path, vfs_node_t *fs_root) {
+    const char *src = "none";
+    const char *fs  = "unknown";
+
+    if (path) {
+        if (strcmp(path, "/") == 0) {
+            src = "/dev/sda";
+            fs  = "ext2";
+        } else if (strcmp(path, "/proc") == 0) {
+            src = "proc";
+            fs  = "proc";
+        } else if (strcmp(path, "/dev") == 0) {
+            src = "devfs";
+            fs  = "devfs";
+        }
+    }
+    return vfs_mount_ex(src, path, fs, fs_root);
+}
+
+size_t vfs_get_mounts_string(char *buf, size_t max_len) {
+    if (!buf || max_len == 0) return 0;
+
+    size_t pos = 0;
+    buf[0] = '\0';
+
+    if (s_root_node) {
+        int n = snprintf(buf + pos, max_len - pos, "%s / %s rw 0 0\n",
+                         s_root_source, s_root_fstype);
+        if (n > 0) {
+            pos += ((size_t)n < max_len - pos) ? (size_t)n : (max_len - pos - 1);
+        }
+    }
+
+    for (size_t i = 0; i < s_mount_count && pos + 1 < max_len; i++) {
+        int n = snprintf(buf + pos, max_len - pos, "%s %s %s rw 0 0\n",
+                         s_mounts[i].source, s_mounts[i].path, s_mounts[i].fstype);
+        if (n > 0) {
+            pos += ((size_t)n < max_len - pos) ? (size_t)n : (max_len - pos - 1);
+        }
+    }
+
+    return pos;
 }
 
 static vfs_node_t *vfs_resolve_internal(const char *path, bool follow_last) {
@@ -706,6 +784,75 @@ int vfs_rename(const char *oldpath, const char *newpath) {
 
     if (!old_parent->ops || !old_parent->ops->rename) return -ENOSYS;
     return old_parent->ops->rename(old_parent, old_name, new_parent, new_name);
+}
+
+int vfs_umount(const char *path) {
+    if (!path || path[0] == '\0') return -EINVAL;
+
+    char clean_path[VFS_MAX_PATH];
+    strncpy(clean_path, path, sizeof(clean_path) - 1);
+    clean_path[sizeof(clean_path) - 1] = '\0';
+    path_canonicalize(clean_path);
+
+    /* Root "/" cannot be unmounted */
+    if (strcmp(clean_path, "/") == 0) {
+        return -EBUSY;
+    }
+
+    /* Find matching mount entry */
+    int found = -1;
+    for (size_t i = 0; i < s_mount_count; i++) {
+        if (strcmp(s_mounts[i].path, clean_path) == 0) {
+            found = (int)i;
+            break;
+        }
+    }
+    if (found == -1) {
+        return -EINVAL; /* Not a mount point */
+    }
+
+    size_t mlen = s_mounts[found].path_len;
+
+    /* Check if another filesystem is mounted underneath this mount point */
+    for (size_t i = 0; i < s_mount_count; i++) {
+        if ((int)i == found) continue;
+        if (strncmp(s_mounts[i].path, clean_path, mlen) == 0 &&
+            s_mounts[i].path[mlen] == '/') {
+            return -EBUSY;
+        }
+    }
+
+    /* Check if any active process currently has its CWD inside this mount point */
+    extern process_t *g_process_list_head;
+    for (process_t *p = g_process_list_head; p != NULL; p = p->global_next) {
+        if (p->state == PROC_ZOMBIE) continue;
+        if (strncmp(p->cwd_path, clean_path, mlen) == 0 &&
+            (p->cwd_path[mlen] == '\0' || p->cwd_path[mlen] == '/')) {
+            return -EBUSY;
+        }
+    }
+
+    vfs_node_t *fs_root = s_mounts[found].fs_root;
+
+    /* Shift remaining mounts down */
+    for (size_t i = (size_t)found; i + 1 < s_mount_count; i++) {
+        s_mounts[i] = s_mounts[i + 1];
+    }
+    s_mount_count--;
+    memset(&s_mounts[s_mount_count], 0, sizeof(vfs_mount_entry_t));
+
+    /* Clean up mount root node if it is a dynamically allocated FS root (skip static devfs root) */
+    if (fs_root && fs_root != devfs_get_root()) {
+        if (fs_root->ops && fs_root->ops->close) {
+            fs_root->ops->close(fs_root);
+        }
+        if (fs_root->priv) {
+            kfree(fs_root->priv);
+        }
+        kfree(fs_root);
+    }
+
+    return 0;
 }
 
 static const vfs_ops_t s_bdev_node_ops = {

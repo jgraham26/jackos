@@ -7,8 +7,11 @@ STAGE2_BIN := $(BOOT_DIR)/src/stage2/stage2.bin
 
 
 QEMU       := qemu-system-x86_64
-QEMU_FLAGS := -m 256M -drive format=raw,file=$(DISK_IMG) -serial stdio -vga std
-
+QEMU_FLAGS := -m 256M -device ahci,id=ahci -drive id=disk,format=raw,file=$(DISK_IMG),if=none \
+              -serial stdio -vga std -device ide-hd,drive=disk,bus=ahci.0 \
+              -netdev user,id=net0,dns=8.8.8.8 -device e1000,netdev=net0 \
+              -object filter-dump,id=f1,netdev=net0,file=/tmp/jackos.pcap
+			  
 .PHONY: all boot kernel prog disk qemu qemu_dbg bochs clean
 
 all: disk
@@ -34,7 +37,7 @@ qemu: $(DISK_IMG)
 	$(QEMU) $(QEMU_FLAGS) -enable-kvm
 
 qemu_dbg: $(DISK_IMG)
-	$(QEMU) $(QEMU_FLAGS) -monitor stdio -s -S -d int -no-reboot
+	$(QEMU) $(QEMU_FLAGS) -d int -no-reboot
 
 bochs: $(DISK_IMG)
 	nm -n $(KERNEL) | awk '{print $$1, $$3}' > $(BUILD_DIR)/kernel.sym

@@ -48,3 +48,6 @@ static inline void sti() {
 static inline void cli() {
     __asm__ volatile ("cli");
 }
+
+typedef void (*irq_simple_handler_t)(void);
+void irq_register(uint8_t irq, irq_simple_handler_t handler);

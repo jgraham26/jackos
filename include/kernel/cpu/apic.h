@@ -50,13 +50,13 @@ void sleep_ms(uint32_t ms);
 #define IOAPIC_REG_REDTBL(n) (0x10 + 2 * (n))
 
 /* Redirection Entry Flags */
-#define IOAPIC_DELIVERY_FIXED        (0 << 8)
-#define IOAPIC_DEST_PHYSICAL         (0 << 11)
-#define IOAPIC_POLARITY_ACTIVE_HIGH  (0 << 13)
-#define IOAPIC_POLARITY_ACTIVE_LOW   (1 << 13)
-#define IOAPIC_TRIGGER_EDGE          (0 << 15)
-#define IOAPIC_TRIGGER_LEVEL         (1 << 15)
-#define IOAPIC_MASKED                (1 << 16)
+#define IOAPIC_DELIVERY_FIXED       (0U << 8)
+#define IOAPIC_DEST_PHYSICAL        (0U << 11)
+#define IOAPIC_POLARITY_ACTIVE_HIGH (0U << 13)
+#define IOAPIC_POLARITY_ACTIVE_LOW  (1U << 13)  /* 0x2000 */
+#define IOAPIC_TRIGGER_EDGE         (0U << 15)
+#define IOAPIC_TRIGGER_LEVEL        (1U << 15)  /* 0x8000 */
+
 
 /* MADT Record Types */
 #define MADT_ENTRY_LOCAL_APIC           0

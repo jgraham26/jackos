@@ -16,6 +16,7 @@
 #include "mem/kstack.h"
 #include "drivers/klog.h"
 #include "stdbool.h"
+#include "cpu/syscall.h"
 #include <errno.h>
 
 #define WNOHANG 1
@@ -164,6 +165,12 @@ process_t *process_create() {
     proc->mmap_next = MMAP_BASE_ADDR;
     proc->pgid = proc->pid;
 
+    proc->utime_ns = 0;
+    proc->stime_ns = 0;
+    proc->cutime_ns = 0;
+    proc->cstime_ns = 0;
+    proc->last_account_ns = 0;
+
     proc->fd_table[0] = vfs_open("/dev/console", O_RDONLY);
     proc->fd_table[1] = vfs_open("/dev/console", O_WRONLY);
     proc->fd_table[2] = vfs_open("/dev/console", O_WRONLY);
@@ -273,6 +280,12 @@ int64_t sys_fork(syscall_saved_regs_t *regs) {
     memcpy(child_proc->cmdline, parent_proc->cmdline, sizeof(child_proc->cmdline));
     child_proc->cmdline_len = parent_proc->cmdline_len;
 
+    child_proc->utime_ns = 0;
+    child_proc->stime_ns = 0;
+    child_proc->cutime_ns = 0;
+    child_proc->cstime_ns = 0;
+    child_proc->last_account_ns = 0;
+
     strncpy(child_proc->cwd_path, parent_proc->cwd_path, sizeof(child_proc->cwd_path) - 1);
     child_proc->cwd_path[sizeof(child_proc->cwd_path) - 1] = '\0';
 
@@ -306,18 +319,27 @@ int64_t sys_fork(syscall_saved_regs_t *regs) {
     
     memset(child_frame, 0, sizeof(interrupt_frame_t));
 
-    child_frame->rbp    = regs->rbp;
-    child_frame->rbx    = regs->rbx;
-    child_frame->r12    = regs->r12;
-    child_frame->r13    = regs->r13;
-    child_frame->r14    = regs->r14;
     child_frame->r15    = regs->r15;
+    child_frame->r14    = regs->r14;
+    child_frame->r13    = regs->r13;
+    child_frame->r12    = regs->r12;
+    child_frame->r11    = regs->rflags | 0x202;
+    child_frame->r10    = regs->r10;
+    child_frame->r9     = regs->r9;
+    child_frame->r8     = regs->r8;
+    child_frame->rbp    = regs->rbp;
+    child_frame->rdi    = regs->rdi;
+    child_frame->rsi    = regs->rsi;
+    child_frame->rdx    = regs->rdx;
+    child_frame->rcx    = regs->rip;
+    child_frame->rbx    = regs->rbx;
+    child_frame->rax    = 0; /* Child returns 0 */
+
     child_frame->rip    = regs->rip;
     child_frame->cs     = USER_CS_SELECTOR;
     child_frame->rflags = regs->rflags | 0x202;
     child_frame->rsp    = regs->rsp;
     child_frame->ss     = USER_DS_SELECTOR;
-    child_frame->rax    = 0; /* Child returns 0 */
 
     child_thread->rsp = child_frame;
 
@@ -403,8 +425,21 @@ static process_t *find_and_unlink_zombie(process_t *parent, int64_t target_pid, 
     return NULL;
 }
 
+static void fill_rusage_from_ns(linux_rusage_t *ru, uint64_t utime_ns, uint64_t stime_ns) {
+    memset(ru, 0, sizeof(linux_rusage_t));
+    ru->ru_utime.tv_sec  = (int64_t)(utime_ns / 1000000000ULL);
+    ru->ru_utime.tv_usec = (int64_t)((utime_ns % 1000000000ULL) / 1000ULL);
+    ru->ru_stime.tv_sec  = (int64_t)(stime_ns / 1000000000ULL);
+    ru->ru_stime.tv_usec = (int64_t)((stime_ns % 1000000000ULL) / 1000ULL);
+}
+
 int64_t sys_wait4(int64_t pid, int *wstatus, int options, void *rusage) {
-    (void)rusage;
+    if (rusage) {
+        if (!validate_user_buffer(rusage, sizeof(linux_rusage_t))) {
+            return -EFAULT;
+        }
+        memset(rusage, 0, sizeof(linux_rusage_t));
+    }
     if (!g_current_thread || !g_current_thread->process) {
         return -EINVAL;
     }
@@ -422,11 +457,25 @@ int64_t sys_wait4(int64_t pid, int *wstatus, int options, void *rusage) {
         process_t *zombie = find_and_unlink_zombie(parent, pid, &has_living_children);
 
         if (zombie) {
+            uint64_t total_utime_ns = zombie->utime_ns + zombie->cutime_ns;
+            uint64_t total_stime_ns = zombie->stime_ns + zombie->cstime_ns;
+
+            parent->cutime_ns += total_utime_ns;
+            parent->cstime_ns += total_stime_ns;
+
             spinlock_irqrestore(&s_sched_lock, flags);
             int64_t zombie_pid = (int64_t)zombie->pid;
 
             if (wstatus) {
                 *wstatus = zombie->exit_status;
+            }
+
+            if (rusage) {
+                linux_rusage_t *ru = (linux_rusage_t *)rusage;
+                ru->ru_utime.tv_sec  = (int64_t)(total_utime_ns / 1000000000ULL);
+                ru->ru_utime.tv_usec = (int64_t)((total_utime_ns % 1000000000ULL) / 1000ULL);
+                ru->ru_stime.tv_sec  = (int64_t)(total_stime_ns / 1000000000ULL);
+                ru->ru_stime.tv_usec = (int64_t)((total_stime_ns % 1000000000ULL) / 1000ULL);
             }
 
             process_destroy(zombie);
@@ -452,6 +501,37 @@ int64_t sys_wait4(int64_t pid, int *wstatus, int options, void *rusage) {
 
         sched_yield();
     }
+}
+
+int64_t sys_getrusage(int who, void *rusage) {
+    if (!rusage || !validate_user_buffer(rusage, sizeof(linux_rusage_t))) {
+        return -EFAULT;
+    }
+    if (!g_current_thread || !g_current_thread->process) {
+        return -EINVAL;
+    }
+
+    process_t *proc = g_current_thread->process;
+    uint64_t u_ns = 0;
+    uint64_t s_ns = 0;
+
+    if (who == 0) { /* RUSAGE_SELF */
+        u_ns = proc->utime_ns;
+        s_ns = proc->stime_ns;
+    } else if (who == -1) { /* RUSAGE_CHILDREN */
+        u_ns = proc->cutime_ns;
+        s_ns = proc->cstime_ns;
+    } else {
+        return -EINVAL;
+    }
+
+    linux_rusage_t *ru = (linux_rusage_t *)rusage;
+    memset(ru, 0, sizeof(linux_rusage_t));
+    ru->ru_utime.tv_sec  = (int64_t)(u_ns / 1000000000ULL);
+    ru->ru_utime.tv_usec = (int64_t)((u_ns % 1000000000ULL) / 1000ULL);
+    ru->ru_stime.tv_sec  = (int64_t)(s_ns / 1000000000ULL);
+    ru->ru_stime.tv_usec = (int64_t)((s_ns % 1000000000ULL) / 1000ULL);
+    return 0;
 }
 
 #define MAX_EXEC_ARGS 64

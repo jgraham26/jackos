@@ -2,6 +2,7 @@
 #include <string.h>
 #include "cpu/gdt.h"
 #include "cpu/idt.h"
+#include "cpu/tsc.h"
 #include "io.h"
 #include "cpu/signal.h"
 #include "mem/kstack.h"
@@ -154,6 +155,9 @@ void thread_exit(void) {
     uint64_t flags = spinlock_irqsave(&s_sched_lock);
 
     thread_t *dead_thread = g_current_thread;
+    if (dead_thread->process) {
+        sched_account_cpu_time(dead_thread->process, false);
+    }
     dead_thread->state = THREAD_DEAD;
 
     /* Enqueue to dead list for deferred reaping */
@@ -259,6 +263,11 @@ interrupt_frame_t *sched_schedule(interrupt_frame_t *current_frame) {
         return current_frame;
     }
 
+    if (g_current_thread->process) {
+        bool from_user = (current_frame->cs & 0x03) == 0x03;
+        sched_account_cpu_time(g_current_thread->process, from_user);
+    }
+
     g_current_thread->rsp = current_frame;
     fpu_save(g_current_thread->fpu_state);
 
@@ -266,6 +275,8 @@ interrupt_frame_t *sched_schedule(interrupt_frame_t *current_frame) {
 
     uint64_t flags = spinlock_irqsave(&s_sched_lock);
 
+    uint64_t now_ns = tsc_get_monotonic_ns();
+    extern process_t *g_process_list_head;
     /* 1. Wake any expired sleeping threads */
     sched_wake_sleeping_threads_unlocked();
 
@@ -289,7 +300,24 @@ interrupt_frame_t *sched_schedule(interrupt_frame_t *current_frame) {
     next_thread->state = THREAD_RUNNING;
     g_current_thread = next_thread;
 
+    if (next_thread->process) {
+        next_thread->process->last_account_ns = tsc_get_monotonic_ns();
+    }
+
     spinlock_irqrestore(&s_sched_lock, flags);
+
+    for (process_t *p = g_process_list_head; p != NULL; p = p->global_next) {
+        if (p->state == PROC_ZOMBIE || p->itimer_real_expires_ns == 0) continue;
+    
+        if (now_ns >= p->itimer_real_expires_ns) {
+            if (p->itimer_real_interval_ns > 0) {
+                p->itimer_real_expires_ns = now_ns + p->itimer_real_interval_ns;
+            } else {
+                p->itimer_real_expires_ns = 0;
+            }
+            kernel_send_signal(p, SIGALRM);
+        }
+    }
 
     if (next_thread->kstack.top) {
         gdt_set_kernel_stack(next_thread->kstack.top);
@@ -376,4 +404,27 @@ thread_t *thread_create_user(void (*entry_point)(), vmm_pagemap_t *pagemap, stru
     spinlock_irqrestore(&s_sched_lock, flags);
 
     return t;
+}
+
+void sched_account_cpu_time(struct process *proc, bool was_usermode) {
+    if (!proc) return;
+
+    uint64_t now = tsc_get_monotonic_ns();
+    if (proc->last_account_ns != 0 && now > proc->last_account_ns) {
+        uint64_t delta = now - proc->last_account_ns;
+        if (was_usermode) {
+            proc->utime_ns += delta;
+            if (proc->itimer_virt_rem_ns > 0) {
+                if (delta >= proc->itimer_virt_rem_ns) {
+                    proc->itimer_virt_rem_ns = proc->itimer_virt_interval_ns;
+                    kernel_send_signal(proc, SIGVTALRM);
+                } else {
+                    proc->itimer_virt_rem_ns -= delta;
+                }
+            }
+        } else {
+            proc->stime_ns += delta;
+        }
+    }
+    proc->last_account_ns = now;
 }

@@ -30,8 +30,21 @@
 #define SYS_DUP   32
 #define SYS_DUP2  33
 #define SYS_NANOSLEEP    35
+#define SYS_GETITIMER 36
+#define SYS_SETITIMER 38
 #define SYS_GETPID   39
+#define SYS_SOCKET 41
+#define SYS_CONNECT 42
+#define SYS_SENDTO 44
+#define SYS_RECVFROM 45
+#define SYS_SENDMSG 46
+#define SYS_RECVMSG 47
+#define SYS_BIND 49
+#define SYS_GETSOCKNAME 51
+#define SYS_GETPEERNAME 52
+#define SYS_SETSOCKOPT 54
 #define SYS_FORK 57
+#define SYS_VFORK   58
 #define SYS_EXECVE 59
 #define SYS_EXIT         60
 #define SYS_WAIT4 61
@@ -49,6 +62,7 @@
 #define SYS_SYMLINK    88
 #define SYS_READLINK    89
 #define SYS_GETTIMEOFDAY 96
+#define SYS_GETRUSAGE 98
 #define SYS_SYSINFO 99
 #define SYS_GETUID   102
 #define SYS_SYSLOG 103
@@ -61,6 +75,8 @@
 #define SYS_GETPGID 121
 #define SYS_ARCH_PRCTL 158
 #define SYS_SYNC 162
+#define SYS_MOUNT   165
+#define SYS_UMOUNT2 166
 #define SYS_REBOOT 169
 #define SYS_GETTID   186
 #define SYS_GETDENTS64  217
@@ -181,3 +197,35 @@ struct linux_sysinfo {
     uint32_t mem_unit;
     char _f[20 - 2 * sizeof(uint64_t) - sizeof(uint32_t)];
 };
+
+typedef struct {
+    struct linux_timeval ru_utime;
+    struct linux_timeval ru_stime;
+    int64_t ru_maxrss;
+    int64_t ru_ixrss;
+    int64_t ru_idrss;
+    int64_t ru_isrss;
+    int64_t ru_minflt;
+    int64_t ru_majflt;
+    int64_t ru_nswap;
+    int64_t ru_inblock;
+    int64_t ru_oublock;
+    int64_t ru_msgsnd;
+    int64_t ru_msgrcv;
+    int64_t ru_nsignals;
+    int64_t ru_nvcsw;
+    int64_t ru_nivcsw;
+} linux_rusage_t;
+
+struct k_timeval {
+    int64_t tv_sec;
+    int64_t tv_usec;
+};
+
+struct k_itimerval {
+    struct k_timeval it_interval; /* Next value (reload period) */
+    struct k_timeval it_value;    /* Current value (time until next expiration) */
+};
+
+int copy_to_user(void *udst, const void *ksrc, size_t len);
+int copy_from_user(void *kdst, const void *usrc, size_t len);

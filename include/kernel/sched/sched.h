@@ -50,6 +50,7 @@ void sched_yield(void);
 void thread_exit(void);
 void sched_wake_waiters_unlocked(struct process *parent, uint64_t child_pid);
 void queue_push_unlocked(thread_t *t);
+void sched_account_cpu_time(struct process *proc, bool was_usermode);
 
 extern thread_t* g_current_thread;
 extern thread_t *s_wait_queue_head;

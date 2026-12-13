@@ -7,8 +7,7 @@
 #include "mem/vmm.h"
 #include "mem/pmm.h"
 #include "drivers/pit.h"
-#include "sched/sched.h"
-#include "sched/spinlock.h"
+#include "drivers/klog.h"
 #include "stdio.h"
 
 #define LAPIC_DEFAULT_PHYS 0xFEE00000ULL
@@ -193,10 +192,19 @@ static uintptr_t apic_get_base_phys_from_acpi(void) {
 }
 
 static void pic_disable(void) {
-    outb(0x21, 0xFF);
-    io_wait();
-    outb(0xA1, 0xFF);
-    io_wait();
+    /* Remap PIC vectors to 0x20..0x2F before masking so spurious IRQs never hit 0..31 */
+    outb(0x20, 0x11); io_wait();
+    outb(0xA0, 0x11); io_wait();
+    outb(0x21, 0x20); io_wait();
+    outb(0xA1, 0x28); io_wait();
+    outb(0x21, 0x04); io_wait();
+    outb(0xA1, 0x02); io_wait();
+    outb(0x21, 0x01); io_wait();
+    outb(0xA1, 0x01); io_wait();
+
+    /* Mask all legacy PIC lines */
+    outb(0x21, 0xFF); io_wait();
+    outb(0xA1, 0xFF); io_wait();
 }
 
 uint32_t apic_read(uint32_t reg) {
@@ -320,6 +328,10 @@ void ioapic_route_irq(uint8_t irq, uint8_t vector, uint8_t dest_apic_id) {
                 flags |= IOAPIC_TRIGGER_EDGE;
             }
             break;
+
+            if (irq >= 9) {
+                flags = IOAPIC_TRIGGER_LEVEL | IOAPIC_POLARITY_ACTIVE_LOW;
+            }
         }
     }
 
@@ -334,4 +346,6 @@ void ioapic_route_irq(uint8_t irq, uint8_t vector, uint8_t dest_apic_id) {
     /* Write to the two 32-bit registers */
     ioapic_write(IOAPIC_REG_REDTBL(redtbl_index), low_word);
     ioapic_write(IOAPIC_REG_REDTBL(redtbl_index) + 1, high_word);
+    klog_printf("[IOAPIC] irq=%u gsi=%u low=%#x readback=%#x\n",
+            irq, gsi, low_word, ioapic_read(IOAPIC_REG_REDTBL(redtbl_index)));
 }

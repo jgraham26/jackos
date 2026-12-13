@@ -19,8 +19,15 @@
 #include "drivers/rtc.h"
 #include <errno.h>
 #include "fs/pipe.h"
+#include "fs/fat32.h"
+#include "fs/ext2.h"
+#include "fs/devfs.h"
+#include "fs/proc.h"
 #include "drivers/ps2_kbd.h"
 #include "sched/spinlock.h"
+#include "stdbool.h"
+#include "net/socket.h"
+#include "net/tcp.h"
 
 #define IA32_EFER       0xC0000080
 #define IA32_STAR       0xC0000081
@@ -116,6 +123,45 @@ typedef int64_t (*syscall_fn_t)(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
         (void)a4; (void)a5; (void)a6; \
         return (int64_t)name((t1)a1, (t2)a2, (t3)a3, regs); \
     }
+
+
+static int copy_user_string(const char *u_str, char *k_buf, size_t max_len) {
+    if (!u_str || !validate_user_buffer((void *)u_str, 1)) {
+        return -EFAULT;
+    }
+    size_t len = 0;
+    while (len < max_len - 1) {
+        if (!validate_user_buffer((void *)(u_str + len), 1)) {
+            return -EFAULT;
+        }
+        char c = u_str[len];
+        k_buf[len] = c;
+        if (c == '\0') {
+            return 0;
+        }
+        len++;
+    }
+    k_buf[max_len - 1] = '\0';
+    return -ENAMETOOLONG;
+}
+
+int copy_from_user(void *kdst, const void *usrc, size_t len) {
+    if (len == 0) return 0;
+    if (!kdst || !usrc || !validate_user_buffer((void *)usrc, len)) {
+        return -1;
+    }
+    memcpy(kdst, usrc, len);
+    return 0;
+}
+
+int copy_to_user(void *udst, const void *ksrc, size_t len) {
+    if (len == 0) return 0;
+    if (!udst || !ksrc || !validate_user_buffer(udst, len)) {
+        return -1;
+    }
+    memcpy(udst, ksrc, len);
+    return 0;
+}
 
 int64_t sys_ioctl(int fd, uint64_t request, void* arg) {
     if (!g_current_thread || !g_current_thread->process) {
@@ -225,16 +271,21 @@ int64_t sys_open(const char* path, int flags, int mode) {
     }
     if (fd == -1) return -EMFILE;
 
-    uint32_t vfs_flags = (uint32_t)flags & (O_RDONLY | O_WRONLY | O_RDWR | O_CREAT | O_APPEND | O_TRUNC | O_NONBLOCK);
 
-    vfs_file_t* f = vfs_open(full_path, vfs_flags);
-    if (!f) {
-        if (flags & 0x40) { /* O_CREAT */
-            vfs_node_t *node = vfs_create(full_path, (uint32_t)mode);
-            if (node) {
-                f = vfs_open(full_path, vfs_flags);
-            }
+    #define LINUX_O_CREAT  0x40
+    #define LINUX_O_TRUNC  0x200
+    #define LINUX_O_APPEND 0x400
+
+    vfs_file_t *f = vfs_open(full_path, (uint32_t)flags);
+    if (!f && (flags & LINUX_O_CREAT)) {
+        vfs_node_t *node = vfs_create(full_path, (uint32_t)mode);
+        if (node) {
+            f = vfs_open(full_path, (uint32_t)flags);
         }
+    }
+    if (f && (flags & LINUX_O_TRUNC) && f->node && f->node->ops && f->node->ops->truncate) {
+        f->node->ops->truncate(f->node, 0);
+        f->offset = 0;
     }
 
     if (proc->pid == 2) {
@@ -603,26 +654,23 @@ int64_t sys_rt_sigaction(int signum, const struct sigaction *act, struct sigacti
 
 int64_t sys_rt_sigreturn(syscall_saved_regs_t *regs) {
     ucontext_frame_t *ctx = (ucontext_frame_t *)regs->rsp;
-
-    /* Restore preserved CPU registers */
-    regs->r15    = ctx->regs.r15;
-    regs->r14    = ctx->regs.r14;
-    regs->r13    = ctx->regs.r13;
-    regs->r12    = ctx->regs.r12;
-    regs->rbx    = ctx->regs.rbx;
-    regs->rbp    = ctx->regs.rbp;
-    regs->rdi    = ctx->regs.rdi;
-    regs->rip    = ctx->regs.rip;
-    regs->rflags = ctx->regs.rflags;
-    regs->rsp    = ctx->regs.rsp;
-
-    /* Restore blocked signal mask */
-    if (g_current_thread && g_current_thread->process) {
-        g_current_thread->process->sig_blocked = ctx->saved_sigmask;
+    if (!validate_user_buffer(ctx, sizeof(ucontext_frame_t))) {
+        sys_exit(128 + SIGSEGV);
+        return 0;
     }
 
-    /* RAX is returned directly by this function */
-    return (int64_t)ctx->orig_rax;
+    uint64_t orig_rax = ctx->orig_rax;
+    uint32_t saved_mask = ctx->saved_sigmask;
+
+    /* Restore ALL registers (including volatile rsi, rdx, rcx, r8-r11) */
+    memcpy(regs, &ctx->regs, sizeof(syscall_saved_regs_t));
+    regs->rflags = (regs->rflags | 0x202ULL) & ~0x3000ULL;
+
+    if (g_current_thread && g_current_thread->process) {
+        g_current_thread->process->sig_blocked = saved_mask;
+    }
+
+    return (int64_t)orig_rax;
 }
 
 int64_t sys_chdir(const char *path) {
@@ -1123,51 +1171,49 @@ int64_t sys_getegid(void) {
     return 0; /* root group */
 }
 
+extern uint64_t tsc_get_monotonic_ns(void);
+
 int64_t sys_gettimeofday(struct linux_timeval *tv, void *tz) {
     (void)tz;
-    if (!tv) {
-        return 0;
-    }
+    if (!tv) return 0;
     if (!validate_user_buffer(tv, sizeof(struct linux_timeval))) {
         return -EFAULT;
     }
 
-    uint64_t ticks = g_ticks;
+    uint64_t mono_ns = tsc_get_monotonic_ns();
+    uint64_t mono_us = mono_ns / 1000ULL;
+
     struct linux_timeval ktv;
-    ktv.tv_sec  = (int64_t)(rtc_get_boot_epoch() + (ticks / 1000ULL));
-    /* Change to .tv_nsec if your header defines struct linux_timeval with tv_nsec */
-    ktv.tv_usec = (int64_t)((ticks % 1000ULL) * 1000ULL);
+    ktv.tv_sec  = (int64_t)(rtc_get_boot_epoch() + (mono_us / 1000000ULL));
+    ktv.tv_usec = (int64_t)(mono_us % 1000000ULL);
 
     memcpy(tv, &ktv, sizeof(struct linux_timeval));
     return 0;
 }
 
 int64_t sys_clock_gettime(int clockid, struct linux_timeval *tp) {
-    if (!tp) {
-        return -EFAULT;
-    }
-    if (!validate_user_buffer(tp, sizeof(struct linux_timeval))) {
+    if (!tp || !validate_user_buffer(tp, sizeof(struct linux_timeval))) {
         return -EFAULT;
     }
 
-    uint64_t ticks = g_ticks;
+    uint64_t mono_ns = tsc_get_monotonic_ns();
     struct linux_timeval kts;
 
     switch (clockid) {
-        case CLOCK_MONOTONIC:
-        case CLOCK_MONOTONIC_RAW:
-        case CLOCK_MONOTONIC_COARSE:
-        case CLOCK_BOOTTIME:
-        case CLOCK_PROCESS_CPUTIME_ID:
-        case CLOCK_THREAD_CPUTIME_ID:
-            kts.tv_sec  = (int64_t)(ticks / 1000ULL);
-            kts.tv_usec = (int64_t)((ticks % 1000ULL) * 1000000ULL);
+        case 1: /* CLOCK_MONOTONIC */
+        case 4: /* CLOCK_MONOTONIC_RAW */
+        case 6: /* CLOCK_MONOTONIC_COARSE */
+        case 7: /* CLOCK_BOOTTIME */
+        case 2: /* CLOCK_PROCESS_CPUTIME_ID */
+        case 3: /* CLOCK_THREAD_CPUTIME_ID */
+            kts.tv_sec  = (int64_t)(mono_ns / 1000000000ULL);
+            kts.tv_usec = (int64_t)(mono_ns % 1000000000ULL);
             break;
 
-        case CLOCK_REALTIME:
-        case CLOCK_REALTIME_COARSE:
-            kts.tv_sec  = (int64_t)(rtc_get_boot_epoch() + (ticks / 1000ULL));
-            kts.tv_usec = (int64_t)((ticks % 1000ULL) * 1000000ULL);
+        case 0: /* CLOCK_REALTIME */
+        case 5: /* CLOCK_REALTIME_COARSE */
+            kts.tv_sec  = (int64_t)(rtc_get_boot_epoch() + (mono_ns / 1000000000ULL));
+            kts.tv_usec = (int64_t)(mono_ns % 1000000000ULL);
             break;
 
         default:
@@ -1413,6 +1459,26 @@ int64_t sys_pipe(int *pipefd) {
     return sys_pipe2(pipefd, 0);
 }
 
+bool socket_is_socket_file(vfs_file_t *f) {
+    extern vfs_ops_t g_socket_vfs_ops;
+    return f && f->node && f->node->ops == &g_socket_vfs_ops;
+}
+
+bool socket_has_rx_data(vfs_file_t *f) {
+    if (!socket_is_socket_file(f)) return false;
+    socket_t *sock = (socket_t *)f->node->priv;
+
+    uint64_t flags = spinlock_irqsave(&sock->lock);
+    bool ready = false;
+    if (sock->type == SOCK_STREAM) {
+        ready = sock->tcp && (sock->tcp->rx_count > 0 || sock->tcp->peer_closed || sock->tcp->reset);
+    } else {
+        ready = (sock->rx_count > 0);
+    }
+    spinlock_irqrestore(&sock->lock, flags);
+    return ready;
+}
+
 int64_t sys_poll(struct linux_pollfd *fds, uint64_t nfds, int timeout_ms) {
     if (!g_current_thread || !g_current_thread->process) return -ESRCH;
     if (nfds > 0 && (!fds || !validate_user_buffer(fds, nfds * sizeof(struct linux_pollfd)))) {
@@ -1443,11 +1509,14 @@ int64_t sys_poll(struct linux_pollfd *fds, uint64_t nfds, int timeout_ms) {
                     if (kbd_has_data()) {
                         fds[i].revents |= POLLIN;
                     }
+                } else if (socket_is_socket_file(f)) {
+                    if (socket_has_rx_data(f)) {
+                        fds[i].revents |= POLLIN;
+                    }
                 } else {
                     fds[i].revents |= POLLIN;
                 }
             }
-
             if (fds[i].events & POLLOUT) {
                 fds[i].revents |= POLLOUT;
             }
@@ -1469,8 +1538,15 @@ int64_t sys_poll(struct linux_pollfd *fds, uint64_t nfds, int timeout_ms) {
             return -EINTR;
         }
 
+        sti();
         sched_yield();
     }
+}
+
+int64_t sys_sched_yield(void) {
+    sti();
+    sched_yield();
+    return 0;
 }
 
 int64_t sys_symlinkat(const char *target, int newdirfd, const char *linkpath) {
@@ -1656,6 +1732,10 @@ int64_t sys_lseek(int fd, int64_t offset, int whence) {
     vfs_file_t *file = proc->fd_table[fd];
     if (!file->node) return -EBADF;
 
+    if (proc->pid > 2) {
+        klog_printf("[LSEEK] fd=%d off=%lld whence=%d flags=%#x\n", fd, offset, whence, file->node->flags);
+    }
+
     /* Pipes, sockets, and character devices (console/tty) cannot be seeked */
     if (file->node->flags & VFS_CHARDEVICE) {
         return -ESPIPE;
@@ -1673,6 +1753,7 @@ int64_t sys_lseek(int fd, int64_t offset, int whence) {
     }
 
     if (new_offset < 0) return -EINVAL;
+
 
     file->offset = (uint64_t)new_offset;
     return new_offset;
@@ -1725,15 +1806,21 @@ int64_t sys_readlink(const char *pathname, char *buf, size_t bufsiz) {
 int64_t sys_nanosleep(const struct linux_timeval* ts, struct linux_timeval* unused) {
     (void)unused;
     if (!ts || (uintptr_t)ts >= 0x0000800000000000ULL) {
-        return (uint64_t)-EFAULT;
+        return -EFAULT;
     }
-
-    if (ts->tv_usec < 0 || ts->tv_usec < 0 || ts->tv_usec >= 1000000000L) {
-        return (uint64_t)-EINVAL;
+    if (ts->tv_sec < 0 || ts->tv_usec < 0 || ts->tv_usec >= 1000000000L) {
+        return -EINVAL;
     }
 
     uint32_t ms = (uint32_t)(ts->tv_sec * 1000 + ts->tv_usec / 1000000L);
     sleep_ms(ms);
+
+    if (g_current_thread && g_current_thread->process) {
+        process_t *proc = g_current_thread->process;
+        if (proc->sig_pending & ~proc->sig_blocked) {
+            return -EINTR;
+        }
+    }
     return 0;
 }
 
@@ -1974,6 +2061,215 @@ int64_t sys_access(const char *pathname, int mode) {
     return sys_faccessat(AT_FDCWD, pathname, mode, 0);
 }
 
+int64_t sys_mount(const char *source, const char *target,
+                  const char *filesystemtype, uint64_t mountflags,
+                  const void *data) {
+    (void)mountflags;
+    (void)data;
+
+    if (!g_current_thread || !g_current_thread->process) {
+        return -ESRCH;
+    }
+
+    char ksource[VFS_MAX_PATH];
+    char ktarget[VFS_MAX_PATH];
+    char kfstype[32];
+
+    int err = copy_user_string(source, ksource, sizeof(ksource));
+    if (err != 0) return err;
+
+    err = copy_user_string(target, ktarget, sizeof(ktarget));
+    if (err != 0) return err;
+
+    err = copy_user_string(filesystemtype, kfstype, sizeof(kfstype));
+    if (err != 0) return err;
+
+    /* Verify target mountpoint exists and is a directory */
+    vfs_node_t *target_node = vfs_resolve_path(ktarget);
+    if (!target_node) {
+        return -ENOENT;
+    }
+    if (!(target_node->flags & VFS_DIRECTORY)) {
+        return -ENOTDIR;
+    }
+
+    vfs_node_t *fs_root = NULL;
+
+    /* Virtual filesystems (no backing block device required) */
+    if (strcmp(kfstype, "proc") == 0) {
+        fs_root = procfs_create_root();
+        if (!fs_root) return -ENOMEM;
+    } else if (strcmp(kfstype, "devfs") == 0 || strcmp(kfstype, "devtmpfs") == 0) {
+        fs_root = devfs_get_root();
+        if (!fs_root) return -ENODEV;
+    }
+    /* Block-device backed filesystems (ext2, fat32/vfat) */
+    else if (strcmp(kfstype, "ext2") == 0 ||
+             strcmp(kfstype, "fat32") == 0 ||
+             strcmp(kfstype, "vfat") == 0) {
+        /* Resolve source device node (e.g. "/dev/sdb1" -> block_device_t*) */
+        vfs_node_t *src_node = vfs_resolve_path(ksource);
+        block_device_t *bdev = NULL;
+
+        if (src_node) {
+            if (!(src_node->flags & VFS_BLOCKDEVICE) || !src_node->priv) {
+                return -ENOTBLK;
+            }
+            bdev = (block_device_t *)src_node->priv;
+        } else {
+            /* Fallback: allow passing bare block device name (e.g. "sdb1") */
+            bdev = bdev_get(ksource);
+            if (!bdev) return -ENOENT;
+        }
+
+        if (strcmp(kfstype, "ext2") == 0) {
+            fs_root = ext2_mount(bdev);
+        } else {
+            fs_root = fat32_mount(bdev);
+        }
+
+        if (!fs_root) {
+            return -EINVAL; /* Invalid superblock / BPB or I/O error */
+        }
+    } else {
+        klog_printf("[MOUNT] Unsupported filesystem type '%s'\n", kfstype);
+        return -ENODEV;
+    }
+
+    /* Register in VFS mount table (updates /proc/mounts automatically) */
+    if (vfs_mount_ex(ksource, ktarget, kfstype, fs_root) != 0) {
+        return -EBUSY;
+    }
+
+    klog_printf("[MOUNT] Mounted %s on %s type %s\n", ksource, ktarget, kfstype);
+    return 0;
+}
+
+#define MNT_FORCE       1
+#define MNT_DETACH      2
+#define MNT_EXPIRE      4
+#define UMOUNT_NOFOLLOW 8
+
+int64_t sys_umount2(const char *target, int flags) {
+    if (!g_current_thread || !g_current_thread->process) {
+        return -ESRCH;
+    }
+    if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW)) {
+        return -EINVAL;
+    }
+
+    char ktarget[VFS_MAX_PATH];
+    int err = resolve_at_path(AT_FDCWD, target, ktarget, sizeof(ktarget));
+    if (err != 0) {
+        return err;
+    }
+
+    /* If relative path was passed, resolve against CWD before unmounting */
+    char full_path[VFS_MAX_PATH];
+    if (ktarget[0] == '/') {
+        strncpy(full_path, ktarget, sizeof(full_path) - 1);
+        full_path[sizeof(full_path) - 1] = '\0';
+    } else {
+        process_t *proc = g_current_thread->process;
+        const char *cwd = (proc->cwd_path[0] != '\0') ? proc->cwd_path : "/";
+        snprintf(full_path, sizeof(full_path), "%s%s%s",
+                 cwd, (strcmp(cwd, "/") == 0) ? "" : "/", ktarget);
+    }
+
+    int rc = vfs_umount(full_path);
+    if (rc == 0) {
+        klog_printf("[UMOUNT] Unmounted %s\n", full_path);
+    }
+    return rc;
+}
+
+static inline uint64_t timeval_to_ns(const struct k_timeval *tv) {
+    return (uint64_t)tv->tv_sec * 1000000000ULL + (uint64_t)tv->tv_usec * 1000ULL;
+}
+
+static inline void ns_to_timeval(uint64_t ns, struct k_timeval *tv) {
+    tv->tv_sec  = (int64_t)(ns / 1000000000ULL);
+    tv->tv_usec = (int64_t)((ns % 1000000000ULL) / 1000ULL);
+}
+
+#define ITIMER_REAL    0
+#define ITIMER_VIRTUAL 1
+#define ITIMER_PROF    2
+
+int64_t sys_getitimer(int which, void *curr_value_user) {
+    if (!g_current_thread || !g_current_thread->process) return -ESRCH;
+    if (!curr_value_user) return -EFAULT;
+
+    process_t *proc = g_current_thread->process;
+    struct k_itimerval cur = {0};
+
+    if (which == ITIMER_REAL) {
+        uint64_t now = tsc_get_monotonic_ns();
+        uint64_t rem = (proc->itimer_real_expires_ns > now)
+                     ? (proc->itimer_real_expires_ns - now) : 0;
+        ns_to_timeval(rem, &cur.it_value);
+        ns_to_timeval(proc->itimer_real_interval_ns, &cur.it_interval);
+    } else if (which == ITIMER_VIRTUAL) {
+        ns_to_timeval(proc->itimer_virt_rem_ns, &cur.it_value);
+        ns_to_timeval(proc->itimer_virt_interval_ns, &cur.it_interval);
+    } else if (which == ITIMER_PROF) {
+        /* Return disarmed zero struct */
+    } else {
+        return -EINVAL;
+    }
+
+    if (copy_to_user(curr_value_user, &cur, sizeof(cur)) != 0) {
+        return -EFAULT;
+    }
+    return 0;
+}
+
+int64_t sys_setitimer(int which, const void *new_value_user, void *old_value_user) {
+    if (!g_current_thread || !g_current_thread->process) return -ESRCH;
+    if (!new_value_user) return -EFAULT;
+
+    struct k_itimerval new_val;
+    if (copy_from_user(&new_val, new_value_user, sizeof(new_val)) != 0) {
+        return -EFAULT;
+    }
+
+    if (new_val.it_value.tv_sec < 0 || new_val.it_value.tv_usec < 0 ||
+        new_val.it_value.tv_usec >= 1000000 ||
+        new_val.it_interval.tv_sec < 0 || new_val.it_interval.tv_usec < 0 ||
+        new_val.it_interval.tv_usec >= 1000000) {
+        return -EINVAL;
+    }
+
+    if (old_value_user) {
+        int64_t rc = sys_getitimer(which, old_value_user);
+        if (rc < 0) return rc;
+    }
+
+    process_t *proc = g_current_thread->process;
+    uint64_t val_ns      = timeval_to_ns(&new_val.it_value);
+    uint64_t interval_ns = timeval_to_ns(&new_val.it_interval);
+
+    if (which == ITIMER_REAL) {
+        if (val_ns == 0) {
+            proc->itimer_real_expires_ns  = 0;
+            proc->itimer_real_interval_ns = 0;
+        } else {
+            uint64_t now = tsc_get_monotonic_ns();
+            proc->itimer_real_expires_ns  = now + val_ns;
+            proc->itimer_real_interval_ns = interval_ns;
+        }
+        return 0;
+    } else if (which == ITIMER_VIRTUAL) {
+        proc->itimer_virt_rem_ns      = val_ns;
+        proc->itimer_virt_interval_ns = (val_ns == 0) ? 0 : interval_ns;
+        return 0;
+    } else if (which == ITIMER_PROF) {
+        return 0;
+    }
+
+    return -EINVAL;
+}
+
 
 // define syscall wrappers
 
@@ -1995,6 +2291,17 @@ DEFINE_SYSCALL3(sys_dup3,          int, int, int)
 DEFINE_SYSCALL3(sys_fcntl,         int, int, uint64_t)
 DEFINE_SYSCALL3(sys_getdents64,    int, void *, size_t)
 DEFINE_SYSCALL0(sys_sync)
+DEFINE_SYSCALL3(sys_socket, int, int, int)
+DEFINE_SYSCALL3(sys_bind, int, const void*, uint32_t)
+DEFINE_SYSCALL3(sys_connect, int, const void*, uint32_t)
+DEFINE_SYSCALL6(sys_sendto, int, const void*, size_t, int, const void*, uint32_t)
+DEFINE_SYSCALL6(sys_recvfrom, int, void*, size_t, int, void*, uint32_t*)
+DEFINE_SYSCALL5(sys_setsockopt, int, int, int, const void*, uint32_t)
+DEFINE_SYSCALL3(sys_getsockname, int, void*, uint32_t*)
+DEFINE_SYSCALL3(sys_getpeername, int, void*, uint32_t*)
+DEFINE_SYSCALL3(sys_sendmsg, int, const void *, int)
+DEFINE_SYSCALL3(sys_recvmsg, int, void *, int)
+
 
 /* Filesystem & Metadata */
 DEFINE_SYSCALL2(sys_stat,          const char *, struct linux_stat *)
@@ -2019,6 +2326,8 @@ DEFINE_SYSCALL4(sys_readlinkat,    int, const char *, char *, size_t)
 DEFINE_SYSCALL3(sys_syslog, int, char *, int)
 DEFINE_SYSCALL2(sys_access,        const char *, int)
 DEFINE_SYSCALL4(sys_faccessat,     int, const char *, int, int)
+DEFINE_SYSCALL5(sys_mount, const char *, const char *, const char *, uint64_t, const void *)
+DEFINE_SYSCALL2(sys_umount2, const char *, int)
 
 /* Memory Management */
 DEFINE_SYSCALL6(sys_mmap,          void *, size_t, int, int, int, int64_t)
@@ -2052,6 +2361,10 @@ DEFINE_SYSCALL2(sys_clock_getres,  int, struct linux_timeval *)
 DEFINE_SYSCALL1(sys_uname, struct linux_utsname *)
 DEFINE_SYSCALL1(sys_sysinfo, struct linux_sysinfo *)
 DEFINE_SYSCALL4(sys_reboot, int, int, uint32_t, void*)
+DEFINE_SYSCALL2(sys_getrusage, int, void*)
+DEFINE_SYSCALL2(sys_getitimer, int, void*)
+DEFINE_SYSCALL3(sys_setitimer, int, const void*, void*)
+DEFINE_SYSCALL0(sys_sched_yield)
 
 static const syscall_fn_t s_syscall_table[SYSCALL_MAX] = {
     [SYS_READ]            = wrap_sys_read,
@@ -2075,11 +2388,25 @@ static const syscall_fn_t s_syscall_table[SYSCALL_MAX] = {
     [SYS_WRITEV]          = wrap_sys_writev,
     [SYS_ACCESS]          = wrap_sys_access,
     [SYS_PIPE]            = wrap_sys_pipe,
+    [SYS_SCHED_YIELD]     = wrap_sys_sched_yield,
     [SYS_DUP]             = wrap_sys_dup,
     [SYS_DUP2]            = wrap_sys_dup2,
     [SYS_NANOSLEEP]       = wrap_sys_nanosleep,
+    [SYS_GETITIMER]       = wrap_sys_getitimer,
+    [SYS_SETITIMER]       = wrap_sys_setitimer,
     [SYS_GETPID]          = wrap_sys_getpid,
+    [SYS_SOCKET]          = wrap_sys_socket,
+    [SYS_CONNECT]         = wrap_sys_connect,
+    [SYS_SENDTO]          = wrap_sys_sendto,
+    [SYS_RECVFROM]        = wrap_sys_recvfrom,
+    [SYS_SENDMSG]         = wrap_sys_sendmsg,
+    [SYS_RECVMSG]         = wrap_sys_recvmsg,
+    [SYS_BIND]            = wrap_sys_bind,
+    [SYS_GETSOCKNAME]     = wrap_sys_getsockname,
+    [SYS_GETPEERNAME]     = wrap_sys_getpeername,
+    [SYS_SETSOCKOPT]      = wrap_sys_setsockopt,
     [SYS_FORK]            = wrap_sys_fork,
+    [SYS_VFORK]           = wrap_sys_fork,
     [SYS_EXECVE]          = wrap_sys_execve,
     [SYS_EXIT]            = wrap_sys_exit,
     [SYS_WAIT4]           = wrap_sys_wait4,
@@ -2097,6 +2424,7 @@ static const syscall_fn_t s_syscall_table[SYSCALL_MAX] = {
     [SYS_SYMLINK]         = wrap_sys_symlink,
     [SYS_READLINK]        = wrap_sys_readlink,
     [SYS_GETTIMEOFDAY]    = wrap_sys_gettimeofday,
+    [SYS_GETRUSAGE]       = wrap_sys_getrusage,
     [SYS_SYSINFO]         = wrap_sys_sysinfo,
     [SYS_GETUID]          = wrap_sys_getuid,
     [SYS_SYSLOG]          = wrap_sys_syslog,
@@ -2108,6 +2436,8 @@ static const syscall_fn_t s_syscall_table[SYSCALL_MAX] = {
     [SYS_GETPGID]         = wrap_sys_getpgid,
     [SYS_ARCH_PRCTL]      = wrap_sys_arch_prctl,
     [SYS_SYNC]            = wrap_sys_sync,
+    [SYS_MOUNT]           = wrap_sys_mount,
+    [SYS_UMOUNT2]         = wrap_sys_umount2,
     [SYS_REBOOT]          = wrap_sys_reboot,
     [SYS_GETDENTS64]      = wrap_sys_getdents64,
     [SYS_SET_TID_ADDRESS] = wrap_sys_set_tid_address,
@@ -2126,12 +2456,20 @@ static const syscall_fn_t s_syscall_table[SYSCALL_MAX] = {
 };
 
 int64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, syscall_saved_regs_t *regs) {
+    process_t* proc = g_current_thread ? g_current_thread->process : NULL;
+
+    sched_account_cpu_time(proc, true);
+
     if (num >= SYSCALL_MAX || !s_syscall_table[num]) {
         klog_printf("[SYSCALL] Unknown syscall: %llu\n", num);
         return -ENOSYS;
     }
 
-    return s_syscall_table[num](a1, a2, a3, a4, a5, a6, regs);
+    int64_t ret = s_syscall_table[num](a1, a2, a3, a4, a5, a6, regs);
+
+    proc = g_current_thread ? g_current_thread->process : NULL;
+    sched_account_cpu_time(proc, false);
+    return ret;
 }
 
 

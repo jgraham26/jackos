@@ -264,7 +264,12 @@ void pmm_free_frame(uintptr_t phys_addr) {
 uintptr_t pmm_alloc_frames(size_t count) {
     if (count == 0) return 0;
     if (count == 1) return pmm_alloc_frame();
-    if (used_frames + count > total_frames) return 0;
+
+    uint64_t flags = spinlock_irqsave(&s_pmm_lock);
+    if (used_frames + count > total_frames) {
+        spinlock_irqrestore(&s_pmm_lock, flags);
+        return 0;
+    }
 
     uint64_t consecutive = 0;
     uint64_t start_frame = 0;
@@ -279,9 +284,11 @@ uintptr_t pmm_alloc_frames(size_t count) {
             if (consecutive == count) {
                 for (uint64_t f = start_frame; f < start_frame + count; f++) {
                     bitmap_set(f);
+                    s_refcounts[f] = 1;
                 }
                 used_frames += count;
                 last_frame_allocated = start_frame + count;
+                spinlock_irqrestore(&s_pmm_lock, flags);
                 return (uintptr_t)(start_frame * PAGE_SIZE);
             }
         } else {
@@ -289,6 +296,7 @@ uintptr_t pmm_alloc_frames(size_t count) {
         }
     }
 
+    spinlock_irqrestore(&s_pmm_lock, flags);
     return 0;
 }
 
@@ -365,4 +373,29 @@ uint64_t pmm_get_total_frames() {
 
 uint64_t pmm_get_free_frames() {
     return total_frames - used_frames;
+}
+
+void *pmm_alloc_dma_pages(size_t num_pages, uint64_t *out_phys) {
+    if (num_pages == 0) return NULL;
+
+    uintptr_t phys = pmm_alloc_frames(num_pages);
+    if (!phys) {
+        return NULL;
+    }
+
+    if (out_phys) {
+        *out_phys = (uint64_t)phys;
+    }
+
+    void *virt = (void *)hhdm_physical_to_virtual(phys);
+    memset(virt, 0, num_pages * PAGE_SIZE);
+    return virt;
+}
+
+void pmm_free_dma_pages(void *virt_addr, size_t num_pages) {
+    if (!virt_addr || num_pages == 0) return;
+
+    /* Convert HHDM virtual address back to physical address */
+    uintptr_t phys = (uintptr_t)virt_addr - hhdm_physical_to_virtual(0);
+    pmm_free_frames(phys, num_pages);
 }

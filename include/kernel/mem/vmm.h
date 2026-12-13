@@ -16,6 +16,8 @@
 #define PTE_HUGE          (1ULL << 7)
 #define PTE_GLOBAL        (1ULL << 8)
 #define PTE_NX            (1ULL << 63)
+#define PTE_WC PTE_WRITETHROUGH
+
 
 #define HHDM_VIRTUAL_BASE 0xFFFF800000000000ULL
 
@@ -98,3 +100,4 @@ vma_t *vma_find(struct process *proc, uintptr_t addr);
 void   vma_remove(struct process *proc, uintptr_t start, uintptr_t end);
 vma_t *vma_clone_list(vma_t *src_head);
 void   vma_free_list(vma_t *head);
+void *vmm_map_mmio(uint64_t phys_addr, size_t size);

@@ -1,1 +1,1 @@
-#define NUM_APPLETS 57
+#define NUM_APPLETS 72

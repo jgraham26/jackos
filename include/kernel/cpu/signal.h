@@ -30,6 +30,7 @@ struct process;
 #define SIGCONT   18
 #define SIGSTOP   19
 #define SIGTSTP   20
+#define SIGVTALRM 26
 
 #define NSIG      32
 

@@ -3,6 +3,8 @@
 #include "fs/vfs.h"
 #include "mem/kheap.h"
 #include "drivers/klog.h"
+#include "sched/sched.h"
+#include <stdint.h>
 #include <string.h>
 #include <stdio.h>
 #include <errno.h>
@@ -15,6 +17,21 @@ typedef struct {
     uint32_t           block_groups_count;
     ext2_group_desc_t *bgdt;
     uint32_t           inode_size;
+
+    /* 1-block write-back block bitmap cache & deferred BGDT sync */
+    uint32_t           cached_bitmap_blk;
+    bool               bitmap_dirty;
+    uint8_t           *bitmap_buf;
+    bool               bgdt_dirty;
+    uint32_t           last_alloc_group;
+
+    /* 1-block write-back indirect pointer table caches */
+    uint32_t           cached_ind_blk;
+    bool               ind_dirty;
+    uint32_t          *ind_buf;
+
+    uint32_t           cached_dind_blk;
+    uint32_t          *dind_buf;
 } ext2_fs_t;
 
 typedef struct {
@@ -26,7 +43,8 @@ typedef struct {
 static const vfs_ops_t s_ext2_file_ops;
 static const vfs_ops_t s_ext2_dir_ops;
 
-/* Read one filesystem block (handles block sizes 1024, 2048, 4096) */
+/* --- Low-Level Block & Metadata Cache Helpers --- */
+
 static int ext2_read_block(ext2_fs_t *fs, uint32_t block_num, void *buf) {
     if (!block_num) {
         memset(buf, 0, fs->block_size);
@@ -36,7 +54,100 @@ static int ext2_read_block(ext2_fs_t *fs, uint32_t block_num, void *buf) {
     return bdev_read(fs->bdev, lba, fs->sectors_per_block, buf);
 }
 
-/* Map a file's logical block index to its physical block on disk */
+static int ext2_write_block(ext2_fs_t *fs, uint32_t block_num, const void *buf) {
+    if (!block_num) return -1;
+    uint64_t lba = (uint64_t)block_num * fs->sectors_per_block;
+    return bdev_write(fs->bdev, lba, fs->sectors_per_block, buf);
+}
+
+static int ext2_flush_bitmap_cache(ext2_fs_t *fs) {
+    if (!fs->bitmap_dirty || fs->cached_bitmap_blk == 0) {
+        return 0;
+    }
+    if (ext2_write_block(fs, fs->cached_bitmap_blk, fs->bitmap_buf) != 0) {
+        return -1;
+    }
+    fs->bitmap_dirty = false;
+    return 0;
+}
+
+static int ext2_load_bitmap_block(ext2_fs_t *fs, uint32_t bitmap_blk) {
+    if (fs->cached_bitmap_blk == bitmap_blk) {
+        return 0;
+    }
+    if (ext2_flush_bitmap_cache(fs) != 0) {
+        return -1;
+    }
+    if (ext2_read_block(fs, bitmap_blk, fs->bitmap_buf) != 0) {
+        fs->cached_bitmap_blk = 0;
+        return -1;
+    }
+    fs->cached_bitmap_blk = bitmap_blk;
+    return 0;
+}
+
+static int ext2_flush_ind_cache(ext2_fs_t *fs) {
+    if (!fs->ind_dirty || fs->cached_ind_blk == 0) {
+        return 0;
+    }
+    if (ext2_write_block(fs, fs->cached_ind_blk, fs->ind_buf) != 0) {
+        return -1;
+    }
+    fs->ind_dirty = false;
+    return 0;
+}
+
+static int ext2_load_ind_block(ext2_fs_t *fs, uint32_t ind_blk) {
+    if (fs->cached_ind_blk == ind_blk) {
+        return 0;
+    }
+    if (ext2_flush_ind_cache(fs) != 0) {
+        return -1;
+    }
+    if (ext2_read_block(fs, ind_blk, fs->ind_buf) != 0) {
+        fs->cached_ind_blk = 0;
+        return -1;
+    }
+    fs->cached_ind_blk = ind_blk;
+    return 0;
+}
+
+static int ext2_load_dind_block(ext2_fs_t *fs, uint32_t dind_blk) {
+    if (fs->cached_dind_blk == dind_blk) {
+        return 0;
+    }
+    if (ext2_read_block(fs, dind_blk, fs->dind_buf) != 0) {
+        fs->cached_dind_blk = 0;
+        return -1;
+    }
+    fs->cached_dind_blk = dind_blk;
+    return 0;
+}
+
+static int ext2_sync_bgdt(ext2_fs_t *fs) {
+    if (!fs->bgdt_dirty) return 0;
+
+    uint32_t bgdt_block = (fs->block_size == 1024) ? 2 : 1;
+    size_t bgdt_bytes = fs->block_groups_count * sizeof(ext2_group_desc_t);
+    size_t bgdt_blocks = (bgdt_bytes + fs->block_size - 1) / fs->block_size;
+
+    for (size_t i = 0; i < bgdt_blocks; i++) {
+        if (ext2_write_block(fs, bgdt_block + (uint32_t)i, ((const uint8_t *)fs->bgdt) + (i * fs->block_size)) != 0) {
+            return -1;
+        }
+    }
+    fs->bgdt_dirty = false;
+    return 0;
+}
+
+static void ext2_flush_metadata(ext2_fs_t *fs) {
+    ext2_flush_ind_cache(fs);
+    ext2_flush_bitmap_cache(fs);
+    ext2_sync_bgdt(fs);
+}
+
+/* --- File Block Lookup --- */
+
 static uint32_t ext2_get_file_block(ext2_fs_t *fs, ext2_inode_t *inode, uint32_t logical_block) {
     if (logical_block < 12) {
         return inode->i_block[logical_block];
@@ -48,13 +159,8 @@ static uint32_t ext2_get_file_block(ext2_fs_t *fs, ext2_inode_t *inode, uint32_t
     /* Singly Indirect Block */
     if (logical_block < pointers_per_block) {
         if (!inode->i_block[12]) return 0;
-
-        uint32_t *indirect = (uint32_t *)kmalloc(fs->block_size);
-        if (!indirect) return 0;
-        ext2_read_block(fs, inode->i_block[12], indirect);
-        uint32_t phys = indirect[logical_block];
-        kfree(indirect);
-        return phys;
+        if (ext2_load_ind_block(fs, inode->i_block[12]) != 0) return 0;
+        return fs->ind_buf[logical_block];
     }
 
     logical_block -= pointers_per_block;
@@ -63,39 +169,21 @@ static uint32_t ext2_get_file_block(ext2_fs_t *fs, ext2_inode_t *inode, uint32_t
     uint64_t dbl_pointers = (uint64_t)pointers_per_block * pointers_per_block;
     if (logical_block < dbl_pointers) {
         if (!inode->i_block[13]) return 0;
+        if (ext2_load_dind_block(fs, inode->i_block[13]) != 0) return 0;
 
-        uint32_t *d_indirect = (uint32_t *)kmalloc(fs->block_size);
-        if (!d_indirect) return 0;
-
-        if (ext2_read_block(fs, inode->i_block[13], d_indirect) != 0) {
-            kfree(d_indirect);
-            return 0;
-        }
-
-        uint32_t first_idx = logical_block / pointers_per_block;
+        uint32_t first_idx  = logical_block / pointers_per_block;
         uint32_t second_idx = logical_block % pointers_per_block;
-        uint32_t second_table_blk = d_indirect[first_idx];
-        if (!second_table_blk) {
-            kfree(d_indirect);
-            return 0;
-        }
+        uint32_t second_table_blk = fs->dind_buf[first_idx];
+        if (!second_table_blk) return 0;
 
-        uint32_t *leaf = (uint32_t *)kmalloc(fs->block_size);
-        if (!leaf) {
-            kfree(d_indirect);
-            return 0;
-        }
-
-        ext2_read_block(fs, second_table_blk, leaf);
-        uint32_t phys = leaf[second_idx];
-
-        kfree(leaf);
-        kfree(d_indirect);
-        return phys;
+        if (ext2_load_ind_block(fs, second_table_blk) != 0) return 0;
+        return fs->ind_buf[second_idx];
     }
 
     return 0;
 }
+
+/* --- Inode I/O --- */
 
 static int ext2_read_inode(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *out) {
     if (ino == 0 || ino > fs->sb.s_inodes_count) return -1;
@@ -120,6 +208,33 @@ static int ext2_read_inode(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *out) {
     return 0;
 }
 
+static int ext2_write_inode(ext2_fs_t *fs, uint32_t ino, const ext2_inode_t *in) {
+    if (ino == 0 || ino > fs->sb.s_inodes_count) return -1;
+
+    uint32_t group = (ino - 1) / fs->sb.s_inodes_per_group;
+    uint32_t index = (ino - 1) % fs->sb.s_inodes_per_group;
+
+    uint32_t table_block = fs->bgdt[group].bg_inode_table;
+    uint32_t block_offset = (index * fs->inode_size) / fs->block_size;
+    uint32_t byte_offset  = (index * fs->inode_size) % fs->block_size;
+
+    uint8_t *buf = (uint8_t *)kmalloc(fs->block_size);
+    if (!buf) return -1;
+
+    if (ext2_read_block(fs, table_block + block_offset, buf) != 0) {
+        kfree(buf);
+        return -1;
+    }
+
+    memcpy(buf + byte_offset, in, sizeof(ext2_inode_t));
+
+    int res = ext2_write_block(fs, table_block + block_offset, buf);
+    kfree(buf);
+    return res;
+}
+
+/* --- Symlink & Node Creation --- */
+
 static int64_t ext2_readlink(vfs_node_t *node, char *buf, size_t size) {
     if (!node || !node->priv || !buf || size == 0 || !(node->flags & VFS_SYMLINK)) {
         return -1;
@@ -132,14 +247,12 @@ static int64_t ext2_readlink(vfs_node_t *node, char *buf, size_t size) {
         link_len = size - 1;
     }
 
-    /* Fast symlink: target path (< 60 bytes) is stored inline in i_block[0..14] */
     if (priv->inode.i_size < 60 && priv->inode.i_blocks == 0) {
         memcpy(buf, (const char *)priv->inode.i_block, link_len);
         buf[link_len] = '\0';
         return (int64_t)link_len;
     }
 
-    /* Slow symlink: target path is stored in data block 0 */
     uint8_t *block_buf = (uint8_t *)kmalloc(fs->block_size);
     if (!block_buf) return -1;
 
@@ -166,7 +279,11 @@ static vfs_node_t *ext2_create_vfs_node(ext2_fs_t *fs, uint32_t ino, const char 
 
     vfs_node_t *node = (vfs_node_t *)kmalloc(sizeof(vfs_node_t));
     ext2_node_priv_t *priv = (ext2_node_priv_t *)kmalloc(sizeof(ext2_node_priv_t));
-    if (!node || !priv) return NULL;
+    if (!node || !priv) {
+        if (node) kfree(node);
+        if (priv) kfree(priv);
+        return NULL;
+    }
 
     memset(node, 0, sizeof(vfs_node_t));
     strncpy(node->name, name, sizeof(node->name) - 1);
@@ -181,19 +298,19 @@ static vfs_node_t *ext2_create_vfs_node(ext2_fs_t *fs, uint32_t ino, const char 
     uint16_t fmt = inode.i_mode & 0xF000;
     if (fmt == 0x4000) {
         node->flags = VFS_DIRECTORY;
-        node->ops   = (vfs_ops_t*)&s_ext2_dir_ops;
+        node->ops   = (vfs_ops_t *)&s_ext2_dir_ops;
     } else if (fmt == 0xA000) {
         node->flags = VFS_SYMLINK;
-        node->ops = (vfs_ops_t*)&s_ext2_symlink_ops;
+        node->ops   = (vfs_ops_t *)&s_ext2_symlink_ops;
     } else {
         node->flags = VFS_FILE;
-        node->ops   = (vfs_ops_t*)&s_ext2_file_ops;
+        node->ops   = (vfs_ops_t *)&s_ext2_file_ops;
     }
 
     return node;
 }
 
-/* --- VFS File Operations --- */
+/* --- VFS Read & Directory Lookup --- */
 
 static int64_t ext2_node_read(vfs_file_t *file, void *buf, size_t count) {
     if (!file || !file->node || !file->node->priv || !buf || count == 0) return 0;
@@ -207,17 +324,50 @@ static int64_t ext2_node_read(vfs_file_t *file, void *buf, size_t count) {
         count = file_size - file->offset;
     }
 
-    uint8_t *block_buf = (uint8_t *)kmalloc(fs->block_size);
-    if (!block_buf) return -1;
-
+    uint8_t *block_buf = NULL;
     uint8_t *dst = (uint8_t *)buf;
     size_t bytes_read = 0;
 
     while (bytes_read < count) {
-        uint32_t logical_block = file->offset / fs->block_size;
-        uint32_t offset_in_block = file->offset % fs->block_size;
+        uint32_t logical_block = (uint32_t)(file->offset / fs->block_size);
+        uint32_t offset_in_block = (uint32_t)(file->offset % fs->block_size);
+        size_t remaining = count - bytes_read;
+
+        /* Fast path: block-aligned multi-block contiguous read */
+        if (offset_in_block == 0 && remaining >= fs->block_size) {
+            uint32_t first_phys = ext2_get_file_block(fs, &priv->inode, logical_block);
+            if (first_phys != 0) {
+                uint32_t max_blocks = (uint32_t)(remaining / fs->block_size);
+                uint32_t run_blocks = 1;
+                uint32_t tail_phys = first_phys;
+
+                while (run_blocks < max_blocks) {
+                    uint32_t next_phys = ext2_get_file_block(fs, &priv->inode, logical_block + run_blocks);
+                    if (next_phys != tail_phys + 1) break;
+                    tail_phys = next_phys;
+                    run_blocks++;
+                }
+
+                size_t run_bytes = (size_t)run_blocks * fs->block_size;
+                uint64_t lba = (uint64_t)first_phys * fs->sectors_per_block;
+                if (bdev_read(fs->bdev, lba, run_blocks * fs->sectors_per_block, dst + bytes_read) != 0) {
+                    if (block_buf) kfree(block_buf);
+                    return bytes_read > 0 ? (int64_t)bytes_read : -EIO;
+                }
+
+                bytes_read   += run_bytes;
+                file->offset += run_bytes;
+                continue;
+            }
+        }
+
+        if (!block_buf) {
+            block_buf = (uint8_t *)kmalloc(fs->block_size);
+            if (!block_buf) return bytes_read > 0 ? (int64_t)bytes_read : -ENOMEM;
+        }
+
         size_t to_copy = fs->block_size - offset_in_block;
-        if (to_copy > (count - bytes_read)) to_copy = count - bytes_read;
+        if (to_copy > remaining) to_copy = remaining;
 
         uint32_t phys = ext2_get_file_block(fs, &priv->inode, logical_block);
         if (phys == 0) {
@@ -231,7 +381,7 @@ static int64_t ext2_node_read(vfs_file_t *file, void *buf, size_t count) {
         file->offset += to_copy;
     }
 
-    kfree(block_buf);
+    if (block_buf) kfree(block_buf);
     return (int64_t)bytes_read;
 }
 
@@ -244,7 +394,7 @@ static vfs_node_t *ext2_node_lookup(vfs_node_t *parent, const char *name) {
     if (!block_buf) return NULL;
 
     size_t file_size = priv->inode.i_size;
-    uint32_t num_blocks = (file_size + fs->block_size - 1) / fs->block_size;
+    uint32_t num_blocks = (uint32_t)((file_size + fs->block_size - 1) / fs->block_size);
 
     for (uint32_t b = 0; b < num_blocks; b++) {
         uint32_t phys = ext2_get_file_block(fs, &priv->inode, b);
@@ -282,7 +432,7 @@ static int ext2_node_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out)
     if (!block_buf) return -1;
 
     size_t file_size = priv->inode.i_size;
-    uint32_t num_blocks = (file_size + fs->block_size - 1) / fs->block_size;
+    uint32_t num_blocks = (uint32_t)((file_size + fs->block_size - 1) / fs->block_size);
     uint64_t current_idx = 0;
 
     for (uint32_t b = 0; b < num_blocks; b++) {
@@ -322,11 +472,11 @@ static int ext2_node_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out)
     return -1;
 }
 
-/* Mount Ext2 on top of a block device */
+/* --- Mount --- */
+
 vfs_node_t *ext2_mount(block_device_t *bdev) {
     if (!bdev) return NULL;
 
-    /* Read Superblock (1024 bytes into partition = LBA 2 for 512-byte sectors) */
     uint8_t sb_buf[1024];
     if (bdev_read(bdev, 2, 2, sb_buf) != 0) {
         return NULL;
@@ -349,26 +499,31 @@ vfs_node_t *ext2_mount(block_device_t *bdev) {
     fs->inode_size         = (sb->s_rev_level >= 1) ? sb->s_inode_size : 128;
     fs->block_groups_count = (sb->s_blocks_count + sb->s_blocks_per_group - 1) / sb->s_blocks_per_group;
 
-    /* Read Block Group Descriptor Table */
     uint32_t bgdt_block = (fs->block_size == 1024) ? 2 : 1;
     size_t bgdt_bytes = fs->block_groups_count * sizeof(ext2_group_desc_t);
     size_t bgdt_blocks = (bgdt_bytes + fs->block_size - 1) / fs->block_size;
 
-    fs->bgdt = (ext2_group_desc_t *)kmalloc(bgdt_blocks * fs->block_size);
-    if (!fs->bgdt) {
+    fs->bgdt       = (ext2_group_desc_t *)kmalloc(bgdt_blocks * fs->block_size);
+    fs->bitmap_buf = (uint8_t *)kmalloc(fs->block_size);
+    fs->ind_buf    = (uint32_t *)kmalloc(fs->block_size);
+    fs->dind_buf   = (uint32_t *)kmalloc(fs->block_size);
+    if (!fs->bgdt || !fs->bitmap_buf || !fs->ind_buf || !fs->dind_buf) {
+        if (fs->bgdt) kfree(fs->bgdt);
+        if (fs->bitmap_buf) kfree(fs->bitmap_buf);
+        if (fs->ind_buf) kfree(fs->ind_buf);
+        if (fs->dind_buf) kfree(fs->dind_buf);
         kfree(fs);
         return NULL;
     }
 
     for (size_t i = 0; i < bgdt_blocks; i++) {
-        ext2_read_block(fs, bgdt_block + i, ((uint8_t *)fs->bgdt) + (i * fs->block_size));
+        ext2_read_block(fs, bgdt_block + (uint32_t)i, ((uint8_t *)fs->bgdt) + (i * fs->block_size));
     }
 
     klog_printf("[EXT2] Mounted volume '%s', block_size=%u, inodes=%u\n",
-                  fs->sb.s_volume_name[0] ? fs->sb.s_volume_name : "unnamed",
-                  fs->block_size, fs->sb.s_inodes_count);
+                fs->sb.s_volume_name[0] ? fs->sb.s_volume_name : "unnamed",
+                fs->block_size, fs->sb.s_inodes_count);
 
-    /* Inode 2 is the root directory in ext2 */
     vfs_node_t *root_node = ext2_create_vfs_node(fs, EXT2_ROOT_INO, "/");
     if (root_node) {
         root_node->parent = root_node;
@@ -376,97 +531,53 @@ vfs_node_t *ext2_mount(block_device_t *bdev) {
     return root_node;
 }
 
-/* Write one filesystem block to disk */
-static int ext2_write_block(ext2_fs_t *fs, uint32_t block_num, const void *buf) {
-    if (!block_num) return -1;
-    uint64_t lba = (uint64_t)block_num * fs->sectors_per_block;
-    return bdev_write(fs->bdev, lba, fs->sectors_per_block, buf);
-}
+/* --- Cached Block & Inode Allocation --- */
 
-/* Save the updated Block Group Descriptor Table back to disk */
-static int ext2_sync_bgdt(ext2_fs_t *fs) {
-    uint32_t bgdt_block = (fs->block_size == 1024) ? 2 : 1;
-    size_t bgdt_bytes = fs->block_groups_count * sizeof(ext2_group_desc_t);
-    size_t bgdt_blocks = (bgdt_bytes + fs->block_size - 1) / fs->block_size;
-
-    for (size_t i = 0; i < bgdt_blocks; i++) {
-        if (ext2_write_block(fs, bgdt_block + i, ((const uint8_t *)fs->bgdt) + (i * fs->block_size)) != 0) {
-            return -1;
-        }
-    }
-    return 0;
-}
-
-/* Save an inode structure to disk */
-static int ext2_write_inode(ext2_fs_t *fs, uint32_t ino, const ext2_inode_t *in) {
-    if (ino == 0 || ino > fs->sb.s_inodes_count) return -1;
-
-    uint32_t group = (ino - 1) / fs->sb.s_inodes_per_group;
-    uint32_t index = (ino - 1) % fs->sb.s_inodes_per_group;
-
-    uint32_t table_block = fs->bgdt[group].bg_inode_table;
-    uint32_t block_offset = (index * fs->inode_size) / fs->block_size;
-    uint32_t byte_offset  = (index * fs->inode_size) % fs->block_size;
-
-    uint8_t *buf = (uint8_t *)kmalloc(fs->block_size);
-    if (!buf) return -1;
-
-    if (ext2_read_block(fs, table_block + block_offset, buf) != 0) {
-        kfree(buf);
-        return -1;
-    }
-
-    memcpy(buf + byte_offset, in, sizeof(ext2_inode_t));
-
-    int res = ext2_write_block(fs, table_block + block_offset, buf);
-    kfree(buf);
-    return res;
-}
-
-/* Allocate a new free data block on the filesystem */
-static uint32_t ext2_alloc_block(ext2_fs_t *fs) {
-    uint8_t *bitmap = (uint8_t *)kmalloc(fs->block_size);
-    if (!bitmap) return 0;
-
-    for (uint32_t g = 0; g < fs->block_groups_count; g++) {
+static uint32_t ext2_alloc_block(ext2_fs_t *fs, bool zero_block) {
+    for (uint32_t pass = 0; pass < fs->block_groups_count; pass++) {
+        uint32_t g = (fs->last_alloc_group + pass) % fs->block_groups_count;
         if (fs->bgdt[g].bg_free_blocks_count == 0) continue;
 
         uint32_t bitmap_block = fs->bgdt[g].bg_block_bitmap;
-        if (ext2_read_block(fs, bitmap_block, bitmap) != 0) continue;
+        if (ext2_load_bitmap_block(fs, bitmap_block) != 0) continue;
 
-        for (uint32_t b = 0; b < fs->sb.s_blocks_per_group; b++) {
+        uint32_t max_blocks_in_group = fs->sb.s_blocks_per_group;
+        uint32_t group_start_blk = (g * fs->sb.s_blocks_per_group) + fs->sb.s_first_data_block;
+        if (group_start_blk + max_blocks_in_group > fs->sb.s_blocks_count) {
+            max_blocks_in_group = fs->sb.s_blocks_count - group_start_blk;
+        }
+
+        for (uint32_t b = 0; b < max_blocks_in_group; b++) {
             uint32_t byte_idx = b / 8;
-            uint8_t bit_mask = 1 << (b % 8);
+            uint8_t bit_mask = (uint8_t)(1U << (b % 8));
 
-            if (!(bitmap[byte_idx] & bit_mask)) {
-                /* Mark as used */
-                bitmap[byte_idx] |= bit_mask;
-                ext2_write_block(fs, bitmap_block, bitmap);
+            if (!(fs->bitmap_buf[byte_idx] & bit_mask)) {
+                fs->bitmap_buf[byte_idx] |= bit_mask;
+                fs->bitmap_dirty = true;
+                fs->last_alloc_group = g;
 
-                /* Zero the allocated data block */
-                uint32_t block_num = (g * fs->sb.s_blocks_per_group) + b + fs->sb.s_first_data_block;
-                uint8_t *zero_buf = (uint8_t *)kmalloc(fs->block_size);
-                if (zero_buf) {
-                    memset(zero_buf, 0, fs->block_size);
-                    ext2_write_block(fs, block_num, zero_buf);
-                    kfree(zero_buf);
+                uint32_t block_num = group_start_blk + b;
+
+                if (zero_block) {
+                    uint8_t *zero_buf = (uint8_t *)kmalloc(fs->block_size);
+                    if (zero_buf) {
+                        memset(zero_buf, 0, fs->block_size);
+                        ext2_write_block(fs, block_num, zero_buf);
+                        kfree(zero_buf);
+                    }
                 }
 
                 fs->bgdt[g].bg_free_blocks_count--;
                 fs->sb.s_free_blocks_count--;
-                ext2_sync_bgdt(fs);
-
-                kfree(bitmap);
+                fs->bgdt_dirty = true;
                 return block_num;
             }
         }
     }
 
-    kfree(bitmap);
     return 0; /* Disk full */
 }
 
-/* Allocate a new inode */
 static uint32_t ext2_alloc_inode(ext2_fs_t *fs, int is_dir) {
     uint8_t *bitmap = (uint8_t *)kmalloc(fs->block_size);
     if (!bitmap) return 0;
@@ -479,7 +590,7 @@ static uint32_t ext2_alloc_inode(ext2_fs_t *fs, int is_dir) {
 
         for (uint32_t i = 0; i < fs->sb.s_inodes_per_group; i++) {
             uint32_t byte_idx = i / 8;
-            uint8_t bit_mask = 1 << (i % 8);
+            uint8_t bit_mask = (uint8_t)(1U << (i % 8));
 
             if (!(bitmap[byte_idx] & bit_mask)) {
                 bitmap[byte_idx] |= bit_mask;
@@ -490,6 +601,7 @@ static uint32_t ext2_alloc_inode(ext2_fs_t *fs, int is_dir) {
                     fs->bgdt[g].bg_used_dirs_count++;
                 }
                 fs->sb.s_free_inodes_count--;
+                fs->bgdt_dirty = true;
                 ext2_sync_bgdt(fs);
 
                 kfree(bitmap);
@@ -502,11 +614,11 @@ static uint32_t ext2_alloc_inode(ext2_fs_t *fs, int is_dir) {
     return 0;
 }
 
-static uint32_t ext2_get_or_alloc_file_block(ext2_fs_t *fs, ext2_inode_t *inode, uint32_t logical_block) {
+static uint32_t ext2_get_or_alloc_file_block(ext2_fs_t *fs, ext2_inode_t *inode, uint32_t logical_block, bool zero_data) {
     /* 1. Direct blocks (0..11) */
     if (logical_block < 12) {
         if (inode->i_block[logical_block] == 0) {
-            uint32_t blk = ext2_alloc_block(fs);
+            uint32_t blk = ext2_alloc_block(fs, zero_data);
             if (!blk) return 0;
             inode->i_block[logical_block] = blk;
             inode->i_blocks += (fs->block_size / 512);
@@ -517,38 +629,71 @@ static uint32_t ext2_get_or_alloc_file_block(ext2_fs_t *fs, ext2_inode_t *inode,
     uint32_t pointers_per_block = fs->block_size / sizeof(uint32_t);
     logical_block -= 12;
 
-    /* 2. Singly Indirect Block */
+    /* 2. Singly Indirect Block (i_block[12]) */
     if (logical_block < pointers_per_block) {
         if (inode->i_block[12] == 0) {
-            uint32_t indirect_table = ext2_alloc_block(fs);
+            uint32_t indirect_table = ext2_alloc_block(fs, true);
             if (!indirect_table) return 0;
             inode->i_block[12] = indirect_table;
             inode->i_blocks += (fs->block_size / 512);
         }
 
-        uint32_t *indirect = (uint32_t *)kmalloc(fs->block_size);
-        if (!indirect) return 0;
+        if (ext2_load_ind_block(fs, inode->i_block[12]) != 0) return 0;
 
-        ext2_read_block(fs, inode->i_block[12], indirect);
-
-        if (indirect[logical_block] == 0) {
-            uint32_t blk = ext2_alloc_block(fs);
-            if (!blk) {
-                kfree(indirect);
-                return 0;
-            }
-            indirect[logical_block] = blk;
+        if (fs->ind_buf[logical_block] == 0) {
+            uint32_t blk = ext2_alloc_block(fs, zero_data);
+            if (!blk) return 0;
+            fs->ind_buf[logical_block] = blk;
+            fs->ind_dirty = true;
             inode->i_blocks += (fs->block_size / 512);
-            ext2_write_block(fs, inode->i_block[12], indirect);
         }
 
-        uint32_t phys = indirect[logical_block];
-        kfree(indirect);
-        return phys;
+        return fs->ind_buf[logical_block];
     }
 
-    return 0; /* Exceeds single indirect limit */
+    logical_block -= pointers_per_block;
+
+    /* 3. Doubly Indirect Block (i_block[13]) */
+    uint64_t dbl_pointers = (uint64_t)pointers_per_block * pointers_per_block;
+    if (logical_block < dbl_pointers) {
+        if (inode->i_block[13] == 0) {
+            uint32_t d_indirect_table = ext2_alloc_block(fs, true);
+            if (!d_indirect_table) return 0;
+            inode->i_block[13] = d_indirect_table;
+            inode->i_blocks += (fs->block_size / 512);
+        }
+
+        if (ext2_load_dind_block(fs, inode->i_block[13]) != 0) return 0;
+
+        uint32_t first_idx  = logical_block / pointers_per_block;
+        uint32_t second_idx = logical_block % pointers_per_block;
+
+        if (fs->dind_buf[first_idx] == 0) {
+            uint32_t leaf_table = ext2_alloc_block(fs, true);
+            if (!leaf_table) return 0;
+            fs->dind_buf[first_idx] = leaf_table;
+            inode->i_blocks += (fs->block_size / 512);
+            ext2_write_block(fs, inode->i_block[13], fs->dind_buf);
+        }
+
+        uint32_t second_table_blk = fs->dind_buf[first_idx];
+        if (ext2_load_ind_block(fs, second_table_blk) != 0) return 0;
+
+        if (fs->ind_buf[second_idx] == 0) {
+            uint32_t blk = ext2_alloc_block(fs, zero_data);
+            if (!blk) return 0;
+            fs->ind_buf[second_idx] = blk;
+            fs->ind_dirty = true;
+            inode->i_blocks += (fs->block_size / 512);
+        }
+
+        return fs->ind_buf[second_idx];
+    }
+
+    return 0; /* Exceeds doubly indirect limit */
 }
+
+/* --- Contiguous Batched File Write --- */
 
 static int64_t ext2_node_write(vfs_file_t *file, const void *buf, size_t count) {
     if (!file || !file->node || !file->node->priv || !buf || count == 0) return 0;
@@ -557,35 +702,115 @@ static int64_t ext2_node_write(vfs_file_t *file, const void *buf, size_t count) 
     ext2_fs_t *fs = priv->fs;
     const uint8_t *src = (const uint8_t *)buf;
 
-    uint8_t *block_buf = (uint8_t *)kmalloc(fs->block_size);
-    if (!block_buf) return -1;
+    if (g_current_thread->process->pid > 2) {
+        klog_printf("[WRITE] off=%llu len=%zu i_size=%u\n", file->offset, count, priv->inode.i_size);
+    }
 
+    uint8_t *block_buf = NULL;
     size_t bytes_written = 0;
 
     while (bytes_written < count) {
-        uint32_t logical_block = file->offset / fs->block_size;
-        uint32_t offset_in_block = file->offset % fs->block_size;
-        size_t to_copy = fs->block_size - offset_in_block;
-        if (to_copy > (count - bytes_written)) {
-            to_copy = count - bytes_written;
+        uint32_t logical_block   = (uint32_t)(file->offset / fs->block_size);
+        uint32_t offset_in_block = (uint32_t)(file->offset % fs->block_size);
+        size_t remaining = count - bytes_written;
+
+        /* Fast path: block-aligned multi-block contiguous write */
+        if (offset_in_block == 0 && remaining >= fs->block_size) {
+            uint32_t first_phys = ext2_get_or_alloc_file_block(fs, &priv->inode, logical_block, true);
+            if (first_phys == 0) {
+                if (block_buf) kfree(block_buf);
+                ext2_flush_metadata(fs);
+                ext2_write_inode(fs, priv->ino, &priv->inode);
+                return bytes_written > 0 ? (int64_t)bytes_written : -ENOSPC;
+            }
+
+            /* Cap run to a small contiguous kernel bounce buffer (e.g., 32 KB = 8 blocks) */
+            uint32_t max_blocks = (uint32_t)(remaining / fs->block_size);
+            if (max_blocks > 8) max_blocks = 8;
+
+            uint32_t run_blocks = 1;
+            uint32_t tail_phys = first_phys;
+
+            while (run_blocks < max_blocks) {
+                uint32_t next_phys = ext2_get_or_alloc_file_block(fs, &priv->inode, logical_block + run_blocks, true);
+                if (next_phys == 0 || next_phys != tail_phys + 1) {
+                    break;
+                }
+                tail_phys = next_phys;
+                run_blocks++;
+            }
+
+            size_t run_bytes = (size_t)run_blocks * fs->block_size;
+            void *bounce = kmalloc(run_bytes);
+            if (!bounce) {
+                if (block_buf) kfree(block_buf);
+                ext2_flush_metadata(fs);
+                ext2_write_inode(fs, priv->ino, &priv->inode);
+                return bytes_written > 0 ? (int64_t)bytes_written : -ENOMEM;
+            }
+
+            memcpy(bounce, src + bytes_written, run_bytes);
+            uint64_t lba = (uint64_t)first_phys * fs->sectors_per_block;
+
+            int err = bdev_write(fs->bdev, lba, run_blocks * fs->sectors_per_block, bounce);
+            kfree(bounce);
+
+            if (err != 0) {
+                if (block_buf) kfree(block_buf);
+                ext2_flush_metadata(fs);
+                ext2_write_inode(fs, priv->ino, &priv->inode);
+                return bytes_written > 0 ? (int64_t)bytes_written : -EIO;
+            }
+
+            bytes_written += run_bytes;
+            file->offset  += run_bytes;
+
+            if (file->offset > priv->inode.i_size) {
+                priv->inode.i_size = (uint32_t)file->offset;
+                file->node->size = priv->inode.i_size;
+            }
+            continue;
         }
 
-        uint32_t phys = ext2_get_or_alloc_file_block(fs, &priv->inode, logical_block);
+        /* Slow path: partial head or tail block */
+        if (!block_buf) {
+            block_buf = (uint8_t *)kmalloc(fs->block_size);
+            if (!block_buf) {
+                ext2_flush_metadata(fs);
+                return bytes_written > 0 ? (int64_t)bytes_written : -ENOMEM;
+            }
+        }
+
+        size_t to_copy = fs->block_size - offset_in_block;
+        if (to_copy > remaining) {
+            to_copy = remaining;
+        }
+
+        uint32_t phys = ext2_get_or_alloc_file_block(fs, &priv->inode, logical_block, true);
         if (phys == 0) {
             kfree(block_buf);
-            return bytes_written > 0 ? (int64_t)bytes_written : -1;
+            ext2_flush_metadata(fs);
+            ext2_write_inode(fs, priv->ino, &priv->inode);
+            return bytes_written > 0 ? (int64_t)bytes_written : -ENOSPC;
         }
 
-        /* Read-modify-write if partial block overwrite */
-        if (offset_in_block != 0 || to_copy < fs->block_size) {
+        uint64_t blcok_start = (uint64_t)logical_block * fs->block_size;
+        if (blcok_start < priv->inode.i_size) {
             ext2_read_block(fs, phys, block_buf);
+        } else {
+            memset(block_buf, 0, fs->block_size);
         }
 
         memcpy(block_buf + offset_in_block, src + bytes_written, to_copy);
-        ext2_write_block(fs, phys, block_buf);
+        if (ext2_write_block(fs, phys, block_buf) != 0) {
+            kfree(block_buf);
+            ext2_flush_metadata(fs);
+            ext2_write_inode(fs, priv->ino, &priv->inode);
+            return bytes_written > 0 ? (int64_t)bytes_written : -EIO;
+        }
 
         bytes_written += to_copy;
-        file->offset += to_copy;
+        file->offset  += to_copy;
 
         if (file->offset > priv->inode.i_size) {
             priv->inode.i_size = (uint32_t)file->offset;
@@ -593,17 +818,18 @@ static int64_t ext2_node_write(vfs_file_t *file, const void *buf, size_t count) 
         }
     }
 
-    /* Update on-disk inode metadata (size, blocks) */
+    if (block_buf) kfree(block_buf);
+    ext2_flush_metadata(fs);
     ext2_write_inode(fs, priv->ino, &priv->inode);
-
-    kfree(block_buf);
     return (int64_t)bytes_written;
 }
 
 static const vfs_ops_t s_ext2_file_ops = {
-    .read = ext2_node_read,
+    .read  = ext2_node_read,
     .write = ext2_node_write
 };
+
+/* --- Directory Entry & File Lifecycle Helpers --- */
 
 #define EXT2_DIR_REC_LEN(name_len) (((sizeof(ext2_dir_entry_t) + (name_len) + 3) & ~3))
 
@@ -628,7 +854,6 @@ static int ext2_add_dir_entry(ext2_fs_t *fs, ext2_inode_t *dir_inode, uint32_t d
             ext2_dir_entry_t *entry = (ext2_dir_entry_t *)(buf + offset);
             uint16_t actual_used = EXT2_DIR_REC_LEN(entry->name_len);
 
-            /* Check if entry has excess trailing padding that can accommodate the new record */
             if (entry->rec_len >= actual_used + needed_len) {
                 uint16_t old_rec_len = entry->rec_len;
                 entry->rec_len = actual_used;
@@ -649,8 +874,8 @@ static int ext2_add_dir_entry(ext2_fs_t *fs, ext2_inode_t *dir_inode, uint32_t d
         }
     }
 
-    /* If no space in existing blocks, allocate a new block for the directory */
-    uint32_t new_block = ext2_alloc_block(fs);
+    uint32_t new_block = ext2_alloc_block(fs, true);
+    ext2_flush_metadata(fs);
     if (!new_block) {
         kfree(buf);
         return -1;
@@ -694,17 +919,16 @@ static int ext2_node_symlink(vfs_node_t *parent, const char *name, const char *t
 
     ext2_inode_t new_inode;
     memset(&new_inode, 0, sizeof(ext2_inode_t));
-    new_inode.i_mode        = 0xA1FF; /* S_IFLNK (0xA000) | 0777 */
+    new_inode.i_mode        = 0xA1FF;
     new_inode.i_links_count = 1;
     new_inode.i_size        = (uint32_t)target_len;
 
     if (target_len < 60) {
-        /* Fast symlink: store target string directly inside i_block[0..14] */
         memcpy((char *)new_inode.i_block, target, target_len);
         new_inode.i_blocks = 0;
     } else {
-        /* Slow symlink: allocate one data block and write target string */
-        uint32_t blk = ext2_alloc_block(fs);
+        uint32_t blk = ext2_alloc_block(fs, true);
+        ext2_flush_metadata(fs);
         if (!blk) return -1;
 
         uint8_t *blk_buf = (uint8_t *)kmalloc(fs->block_size);
@@ -727,19 +951,17 @@ static int ext2_node_symlink(vfs_node_t *parent, const char *name, const char *t
         return -1;
     }
 
-    /* Persist updated parent directory inode size/blocks if a new dir block was allocated */
     ext2_write_inode(fs, parent_priv->ino, &parent_priv->inode);
     return 0;
 }
 
 static vfs_node_t *ext2_node_create(vfs_node_t *parent, const char *name, uint32_t mode) {
-    klog_printf("[ext2_create] Creating '%s' in parent inode %u\n", name, parent->inode);
+    (void)mode;
     if (!parent || !parent->priv || !name) return NULL;
     ext2_node_priv_t *parent_priv = (ext2_node_priv_t *)parent->priv;
     ext2_fs_t *fs = parent_priv->fs;
 
     uint32_t ino = ext2_alloc_inode(fs, 0);
-    klog_printf("[ext2_create] ext2_alloc_inode returned ino=%u\n", ino);
     if (!ino) return NULL;
 
     ext2_inode_t new_inode;
@@ -750,9 +972,7 @@ static vfs_node_t *ext2_node_create(vfs_node_t *parent, const char *name, uint32
 
     ext2_write_inode(fs, ino, &new_inode);
 
-    int dir_res = ext2_add_dir_entry(fs, &parent_priv->inode, parent_priv->ino, ino, name, EXT2_FT_REG_FILE);
-    klog_printf("[ext2_create] ext2_add_dir_entry returned %d\n", dir_res);
-    if (dir_res != 0) {
+    if (ext2_add_dir_entry(fs, &parent_priv->inode, parent_priv->ino, ino, name, EXT2_FT_REG_FILE) != 0) {
         return NULL;
     }
 
@@ -763,7 +983,7 @@ static vfs_node_t *ext2_node_create(vfs_node_t *parent, const char *name, uint32
     return node;
 }
 
-/* Free a single block back to its block group bitmap */
+/* Free a single block back to its block group bitmap (cached) */
 static void ext2_free_block(ext2_fs_t *fs, uint32_t block_num) {
     if (block_num < fs->sb.s_first_data_block || block_num >= fs->sb.s_blocks_count) return;
 
@@ -771,50 +991,97 @@ static void ext2_free_block(ext2_fs_t *fs, uint32_t block_num) {
     uint32_t g   = rel / fs->sb.s_blocks_per_group;
     uint32_t b   = rel % fs->sb.s_blocks_per_group;
 
-    uint8_t *bitmap = (uint8_t *)kmalloc(fs->block_size);
-    if (!bitmap) return;
-
     uint32_t bitmap_block = fs->bgdt[g].bg_block_bitmap;
-    if (ext2_read_block(fs, bitmap_block, bitmap) == 0) {
+    if (ext2_load_bitmap_block(fs, bitmap_block) == 0) {
         uint32_t byte_idx = b / 8;
-        uint8_t  bit_mask = 1 << (b % 8);
-        if (bitmap[byte_idx] & bit_mask) {
-            bitmap[byte_idx] &= ~bit_mask;
-            ext2_write_block(fs, bitmap_block, bitmap);
+        uint8_t  bit_mask = (uint8_t)(1U << (b % 8));
+        if (fs->bitmap_buf[byte_idx] & bit_mask) {
+            fs->bitmap_buf[byte_idx] &= ~bit_mask;
+            fs->bitmap_dirty = true;
             fs->bgdt[g].bg_free_blocks_count++;
             fs->sb.s_free_blocks_count++;
-            ext2_sync_bgdt(fs);
+            fs->bgdt_dirty = true;
+            if (g < fs->last_alloc_group) {
+                fs->last_alloc_group = g;
+            }
         }
     }
-    kfree(bitmap);
 }
 
-/* Free an inode's data blocks (direct + singly indirect) and clear its inode bitmap bit */
+/* Free all direct, singly indirect, and doubly indirect blocks of an inode */
+static void ext2_free_inode_data_blocks(ext2_fs_t *fs, ext2_inode_t *inode) {
+    uint32_t ptrs = fs->block_size / sizeof(uint32_t);
+
+    /* 1. Direct blocks (0..11) */
+    for (int i = 0; i < 12; i++) {
+        if (inode->i_block[i]) {
+            ext2_free_block(fs, inode->i_block[i]);
+            inode->i_block[i] = 0;
+        }
+    }
+
+    /* 2. Singly indirect block (i_block[12]) */
+    if (inode->i_block[12]) {
+        if (fs->cached_ind_blk == inode->i_block[12]) {
+            fs->cached_ind_blk = 0;
+            fs->ind_dirty = false;
+        }
+        uint32_t *ind = (uint32_t *)kmalloc(fs->block_size);
+        if (ind) {
+            if (ext2_read_block(fs, inode->i_block[12], ind) == 0) {
+                for (uint32_t i = 0; i < ptrs; i++) {
+                    if (ind[i]) {
+                        ext2_free_block(fs, ind[i]);
+                    }
+                }
+            }
+            kfree(ind);
+        }
+        ext2_free_block(fs, inode->i_block[12]);
+        inode->i_block[12] = 0;
+    }
+
+    /* 3. Doubly indirect block (i_block[13]) */
+    if (inode->i_block[13]) {
+        if (fs->cached_dind_blk == inode->i_block[13]) {
+            fs->cached_dind_blk = 0;
+        }
+        uint32_t *d_ind = (uint32_t *)kmalloc(fs->block_size);
+        uint32_t *leaf  = (uint32_t *)kmalloc(fs->block_size);
+        if (d_ind && leaf) {
+            if (ext2_read_block(fs, inode->i_block[13], d_ind) == 0) {
+                for (uint32_t i = 0; i < ptrs; i++) {
+                    if (!d_ind[i]) continue;
+                    if (fs->cached_ind_blk == d_ind[i]) {
+                        fs->cached_ind_blk = 0;
+                        fs->ind_dirty = false;
+                    }
+                    if (ext2_read_block(fs, d_ind[i], leaf) == 0) {
+                        for (uint32_t j = 0; j < ptrs; j++) {
+                            if (leaf[j]) {
+                                ext2_free_block(fs, leaf[j]);
+                            }
+                        }
+                    }
+                    ext2_free_block(fs, d_ind[i]);
+                }
+            }
+        }
+        if (leaf)  kfree(leaf);
+        if (d_ind) kfree(d_ind);
+        ext2_free_block(fs, inode->i_block[13]);
+        inode->i_block[13] = 0;
+    }
+
+    inode->i_blocks = 0;
+    ext2_flush_metadata(fs);
+}
+
 static void ext2_free_inode_and_blocks(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *inode, bool is_dir) {
-    /* Only free data blocks if not a fast inline symlink */
     bool is_fast_symlink = (((inode->i_mode & 0xF000) == 0xA000) && inode->i_size < 60 && inode->i_blocks == 0);
 
     if (!is_fast_symlink) {
-        for (int i = 0; i < 12; i++) {
-            if (inode->i_block[i]) {
-                ext2_free_block(fs, inode->i_block[i]);
-                inode->i_block[i] = 0;
-            }
-        }
-        if (inode->i_block[12]) {
-            uint32_t *ind = (uint32_t *)kmalloc(fs->block_size);
-            if (ind) {
-                if (ext2_read_block(fs, inode->i_block[12], ind) == 0) {
-                    uint32_t ptrs = fs->block_size / sizeof(uint32_t);
-                    for (uint32_t i = 0; i < ptrs; i++) {
-                        if (ind[i]) ext2_free_block(fs, ind[i]);
-                    }
-                }
-                kfree(ind);
-            }
-            ext2_free_block(fs, inode->i_block[12]);
-            inode->i_block[12] = 0;
-        }
+        ext2_free_inode_data_blocks(fs, inode);
     }
 
     memset(inode, 0, sizeof(ext2_inode_t));
@@ -829,7 +1096,7 @@ static void ext2_free_inode_and_blocks(ext2_fs_t *fs, uint32_t ino, ext2_inode_t
     uint32_t bitmap_block = fs->bgdt[g].bg_inode_bitmap;
     if (ext2_read_block(fs, bitmap_block, bitmap) == 0) {
         uint32_t byte_idx = idx / 8;
-        uint8_t  bit_mask = 1 << (idx % 8);
+        uint8_t  bit_mask = (uint8_t)(1U << (idx % 8));
         if (bitmap[byte_idx] & bit_mask) {
             bitmap[byte_idx] &= ~bit_mask;
             ext2_write_block(fs, bitmap_block, bitmap);
@@ -838,13 +1105,13 @@ static void ext2_free_inode_and_blocks(ext2_fs_t *fs, uint32_t ino, ext2_inode_t
                 fs->bgdt[g].bg_used_dirs_count--;
             }
             fs->sb.s_free_inodes_count++;
+            fs->bgdt_dirty = true;
             ext2_sync_bgdt(fs);
         }
     }
     kfree(bitmap);
 }
 
-/* Remove a directory entry by name, optionally returning its inode number */
 static int ext2_remove_dir_entry(ext2_fs_t *fs, ext2_inode_t *dir_inode, const char *name, uint32_t *out_ino) {
     size_t name_len = strlen(name);
     uint8_t *buf = (uint8_t *)kmalloc(fs->block_size);
@@ -869,10 +1136,8 @@ static int ext2_remove_dir_entry(ext2_fs_t *fs, ext2_inode_t *dir_inode, const c
                 if (out_ino) *out_ino = entry->inode;
 
                 if (prev) {
-                    /* Merge current entry's length into previous entry */
                     prev->rec_len += entry->rec_len;
                 } else {
-                    /* First entry in block: mark unused by zeroing inode */
                     entry->inode = 0;
                 }
 
@@ -890,7 +1155,6 @@ static int ext2_remove_dir_entry(ext2_fs_t *fs, ext2_inode_t *dir_inode, const c
     return -ENOENT;
 }
 
-/* Check whether a directory contains any entries besides "." and ".." */
 static bool ext2_dir_is_empty(ext2_fs_t *fs, ext2_inode_t *dir_inode) {
     uint8_t *buf = (uint8_t *)kmalloc(fs->block_size);
     if (!buf) return false;
@@ -932,10 +1196,10 @@ static int ext2_node_mkdir(vfs_node_t *parent, const char *name, uint32_t mode) 
     uint32_t ino = ext2_alloc_inode(fs, 1);
     if (!ino) return -ENOSPC;
 
-    uint32_t blk = ext2_alloc_block(fs);
+    uint32_t blk = ext2_alloc_block(fs, true);
+    ext2_flush_metadata(fs);
     if (!blk) return -ENOSPC;
 
-    /* Initialize directory block with "." and ".." */
     uint8_t *dir_buf = (uint8_t *)kmalloc(fs->block_size);
     if (!dir_buf) return -ENOMEM;
     memset(dir_buf, 0, fs->block_size);
@@ -961,7 +1225,7 @@ static int ext2_node_mkdir(vfs_node_t *parent, const char *name, uint32_t mode) 
     ext2_inode_t new_inode;
     memset(&new_inode, 0, sizeof(ext2_inode_t));
     new_inode.i_mode        = 0x4000 | (mode & 0777 ? (mode & 0777) : 0755);
-    new_inode.i_links_count = 2; /* "." + parent entry */
+    new_inode.i_links_count = 2;
     new_inode.i_size        = fs->block_size;
     new_inode.i_blocks      = fs->block_size / 512;
     new_inode.i_block[0]    = blk;
@@ -972,7 +1236,6 @@ static int ext2_node_mkdir(vfs_node_t *parent, const char *name, uint32_t mode) 
         return -ENOSPC;
     }
 
-    /* Increment parent's link count for child's ".." */
     parent_priv->inode.i_links_count++;
     ext2_write_inode(fs, parent_priv->ino, &parent_priv->inode);
     return 0;
@@ -1066,12 +1329,10 @@ static int ext2_node_rename(vfs_node_t *old_parent, const char *old_name,
     kfree(src_priv);
     kfree(src);
 
-    /* If moving to the exact same directory & filename, it's a POSIX no-op */
     if (old_ppriv->ino == new_ppriv->ino && strcmp(old_name, new_name) == 0) {
         return 0;
     }
 
-    /* If destination exists, remove it first (POSIX atomic replace semantics) */
     vfs_node_t *dst = ext2_node_lookup(new_parent, new_name);
     if (dst) {
         bool dst_is_dir = (dst->flags & VFS_DIRECTORY) != 0;
@@ -1093,7 +1354,6 @@ static int ext2_node_rename(vfs_node_t *old_parent, const char *old_name,
 
     ext2_remove_dir_entry(fs, &old_ppriv->inode, old_name, NULL);
 
-    /* If a directory moved across different parents, update its ".." entry and parent link counts */
     if (src_is_dir && old_ppriv->ino != new_ppriv->ino) {
         ext2_inode_t moved_dir;
         if (ext2_read_inode(fs, src_ino, &moved_dir) == 0 && moved_dir.i_block[0]) {
@@ -1126,27 +1386,7 @@ static int ext2_node_truncate(vfs_node_t *node, uint64_t length) {
     ext2_fs_t *fs = priv->fs;
 
     if (length == 0) {
-        for (int i = 0; i < 12; i++) {
-            if (priv->inode.i_block[i]) {
-                ext2_free_block(fs, priv->inode.i_block[i]);
-                priv->inode.i_block[i] = 0;
-            }
-        }
-        if (priv->inode.i_block[12]) {
-            uint32_t *ind = (uint32_t *)kmalloc(fs->block_size);
-            if (ind) {
-                if (ext2_read_block(fs, priv->inode.i_block[12], ind) == 0) {
-                    uint32_t ptrs = fs->block_size / sizeof(uint32_t);
-                    for (uint32_t i = 0; i < ptrs; i++) {
-                        if (ind[i]) ext2_free_block(fs, ind[i]);
-                    }
-                }
-                kfree(ind);
-            }
-            ext2_free_block(fs, priv->inode.i_block[12]);
-            priv->inode.i_block[12] = 0;
-        }
-        priv->inode.i_blocks = 0;
+        ext2_free_inode_data_blocks(fs, &priv->inode);
     }
 
     priv->inode.i_size = (uint32_t)length;

@@ -275,30 +275,36 @@ char *strrchr(const char *s, int c) {
 }
 
 
-void *memmove(void *dest, const void *src, size_t n) {
-    // Cast void pointers to unsigned char pointers for byte-level arithmetic
-    unsigned char *d = (unsigned char *)dest;
-    const unsigned char *s = (const unsigned char *)src;
+void *memmove(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
 
-    // Nothing to copy, or source and destination are identical
     if (d == s || n == 0) {
-        return dest;
+        return dst;
     }
 
-    // Case 1: Destination is before source (or non-overlapping)
-    // Safe to copy forward from beginning to end
-    if (d < s) {
-        for (size_t i = 0; i < n; i++) {
-            d[i] = s[i];
-        }
-    } 
-    // Case 2: Destination is after source and may overlap
-    // Copy backward from end to beginning to avoid overwriting unread source bytes
-    else {
-        for (size_t i = n; i > 0; i--) {
-            d[i - 1] = s[i - 1];
-        }
+    if (d < s || d >= s + n) {
+        /* Forward copy: hardware ERMS uses 256/512-bit internal paths */
+        __asm__ volatile(
+            "cld\n\t"
+            "rep movsb"
+            : "+D"(d), "+S"(s), "+c"(n)
+            :
+            : "memory"
+        );
+    } else {
+        /* Backward copy for overlapping regions where dst > src */
+        d += n - 1;
+        s += n - 1;
+        __asm__ volatile(
+            "std\n\t"
+            "rep movsb\n\t"
+            "cld"
+            : "+D"(d), "+S"(s), "+c"(n)
+            :
+            : "memory"
+        );
     }
 
-    return dest;
+    return dst;
 }

@@ -10,6 +10,7 @@
 #define VFS_CHARDEVICE  (1 << 2)  /* 0x04 */
 #define VFS_BLOCKDEVICE (1 << 3)  /* 0x08 */
 #define VFS_SYMLINK     (1 << 4)  /* 0x10 */
+#define VFS_SOCKET      (1 << 5)
 #endif
 
 #define O_RDONLY    0x0000
@@ -111,3 +112,7 @@ int vfs_rename(const char *oldpath, const char *newpath);
 
 int vfs_register_bdev_node(block_device_t *bdev);
 int vfs_mount_bdev(const char *target, const char *bdev_name, vfs_node_t *(*fs_mount)(block_device_t *bdev));
+
+size_t vfs_get_mounts_string(char *buf, size_t max_len);
+int vfs_mount_ex(const char *source, const char *path, const char *fstype, vfs_node_t *fs_root);
+int vfs_umount(const char* path);

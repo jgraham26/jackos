@@ -34,6 +34,8 @@ syscall_entry:
     push rdx                    ; +8:   rdx
     push rax                    ; +0:   rax
 
+    sti
+
     mov rdi, rsp
     call syscall_entry_c
 

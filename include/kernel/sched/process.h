@@ -55,6 +55,17 @@ typedef struct process {
     char cmdline[256];
     size_t cmdline_len;
     vma_t *vma_list;
+
+    uint64_t utime_ns;          /* User-mode CPU time for this process */
+    uint64_t stime_ns;          /* Kernel-mode CPU time for this process */
+    uint64_t cutime_ns;         /* Reaped children's user-mode CPU time */
+    uint64_t cstime_ns;         /* Reaped children's kernel-mode CPU time */
+    uint64_t last_account_ns;   /* TSC timestamp of last CPU time sample */
+
+    uint64_t itimer_real_expires_ns;   /* Monotonic TSC ns deadline (0 = disarmed) */
+    uint64_t itimer_real_interval_ns;  /* Reload interval in ns (0 = one-shot) */
+    uint64_t itimer_virt_rem_ns;       /* Remaining user CPU ns (0 = disarmed) */
+    uint64_t itimer_virt_interval_ns;  /* Reload user CPU interval in ns */
 } process_t;
 
 
@@ -90,3 +101,4 @@ int64_t sys_fork(syscall_saved_regs_t *regs);
 int64_t sys_wait4(int64_t pid, int *wstatus, int options, void *rusage);
 int64_t sys_exit(int status);
 int64_t sys_execve(const char *path, char *const argv[], char *const envp[], syscall_saved_regs_t *regs);
+int64_t sys_getrusage(int who, void *rusage);

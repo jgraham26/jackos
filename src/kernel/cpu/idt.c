@@ -1,6 +1,7 @@
 #include "cpu/idt.h"
 #include "cpu/apic.h"
 #include "drivers/ps2_kbd.h"
+#include "drivers/terminal.h"
 #include "fs/vfs.h"
 #include "kernel.h"
 #include "mem/vmm.h"
@@ -8,6 +9,7 @@
 #include "sched/process.h"
 #include "sched/sched.h"
 #include "mem/pmm.h"
+#include "stdbool.h"
 #include "string.h"
 #include "io.h"
 #include <stddef.h>
@@ -20,6 +22,7 @@ static idtr_t idtr;
 
 typedef void (*interrupt_handler_t)(interrupt_frame_t*);
 interrupt_handler_t isr_handlers[IDT_MAX_ENTRIES - 0x20] = {0};
+static irq_simple_handler_t irq_simple_handlers[16] = {0};
 
 void register_handlers();
 
@@ -77,30 +80,33 @@ void set_idt_gate(int vector, void *handler, uint16_t selector, uint8_t flags, u
 }
 
 void init_idt() {
-    memset(idt_entries, 0, sizeof(idt_entries));
+    memset(idt_entries, 0, sizeof(idt_entries)); // Initialize IDT entries to zero
 
     for (int i = 0; i < 32; i++) {
-        uint8_t ist_val = 0;
+        uint8_t ist_val = 0; // Default IST value
         if (i == 2) {
-            ist_val = 2;
+            ist_val = 2; // Set IST value for Divide by Zero exception
         } else if (i == 8) {
-            ist_val = 1;
+            ist_val = 1; // Set IST value for Double Fault exception
         }
 
+        // Set IDT gate for exceptions 0-31
         set_idt_gate(i, isr_stub_table[i], 0x08, IDT_GATE_INTERRUPT, ist_val);
     }
 
     for (int i = 32; i < 48; i++) {
+        // Set IDT gate for IRQs 0-15
         set_idt_gate(i, isr_stub_table[i], 0x08, IDT_GATE_INTERRUPT, 0);
     }
 
+    // Set IDT gate for reserved vector 0xFF
     set_idt_gate(0xFF, isr_255, 0x08, IDT_GATE_INTERRUPT, 0);
 
-    idtr.limit = sizeof(idt_entries) - 1;
-    idtr.base = (uint64_t)&idt_entries[0];
+    idtr.limit = sizeof(idt_entries) - 1; // Set IDTR limit
+    idtr.base = (uint64_t)&idt_entries[0]; // Set IDTR base address
 
-    load_idtr(&idtr);
-    register_handlers();
+    load_idtr(&idtr); // Load IDTR
+    register_handlers(); // Register interrupt handlers
 }
 
 void sent_pic_eoi(uint8_t vector) {
@@ -110,26 +116,31 @@ void sent_pic_eoi(uint8_t vector) {
     outb(0x20, 0x20);
 }
 
+// Handle page fault interrupt
 static bool handle_page_fault(interrupt_frame_t *frame, uint64_t cr2) {
+    // Check if fault address is in kernel space
     if (cr2 >= 0x0000800000000000ULL) {
         return false;
     }
 
+    // Get current process and page map
     process_t *proc = g_current_thread ? g_current_thread->process : NULL;
     if (!proc || !proc->pagemap) {
         return false;
     }
 
+    // Align fault address to page boundary
     uintptr_t page_vaddr = cr2 & ~(PAGE_SIZE - 1);
     bool present = (frame->err_code & (1ULL << 0)) != 0;
     bool write   = (frame->err_code & (1ULL << 1)) != 0;
 
-    /* Case 1: Protection violation on a present page -> check Copy-on-Write */
+    // Case 1: Protection violation on a present page -> check Copy-on-Write
     if (present) {
         if (!write) {
             return false; /* Read/exec permission fault */
         }
 
+        // Get page table entry for faulting address
         pt_entry_t *pte = vmm_get_pte(proc->pagemap, page_vaddr);
         if (!pte || !(*pte & PTE_PRESENT) || !(*pte & PTE_COW)) {
             return false; /* Genuine write to read-only page (e.g. .rodata) */
@@ -138,14 +149,14 @@ static bool handle_page_fault(interrupt_frame_t *frame, uint64_t cr2) {
         uintptr_t old_phys = *pte & PTE_FRAME_ADDR_MASK;
         uint64_t flags = (*pte & PTE_FLAGS_MASK & ~PTE_COW) | PTE_WRITABLE;
 
+        // If page is not shared, modify in-place
         if (pmm_get_refcount(old_phys) <= 1) {
-            /* Sole remaining owner: reclaim write permission in-place with zero copy */
             *pte = old_phys | flags;
             vmm_invlpg(page_vaddr);
             return true;
         }
 
-        /* Shared by multiple processes or page cache: allocate private copy */
+        // If page is shared, allocate a private copy
         uintptr_t new_phys = pmm_alloc_frame();
         if (!new_phys) {
             return false; /* OOM */
@@ -161,7 +172,7 @@ static bool handle_page_fault(interrupt_frame_t *frame, uint64_t cr2) {
         return true;
     }
 
-    /* Case 2: Non-present page -> check Demand Paging VMA */
+    // Case 2: Non-present page -> check Demand Paging VMA
     vma_t *vma = vma_find(proc, page_vaddr);
     if (!vma) {
         return false;
@@ -178,6 +189,7 @@ static bool handle_page_fault(interrupt_frame_t *frame, uint64_t cr2) {
         phys = pagecache_lookup(vma->file, file_off);
     }
 
+    // If page is not in page cache, allocate a new frame
     if (!phys) {
         phys = pmm_alloc_frame();
         if (!phys) {
@@ -187,6 +199,7 @@ static bool handle_page_fault(interrupt_frame_t *frame, uint64_t cr2) {
         void *page_kptr = (void *)hhdm_physical_to_virtual(phys);
         memset(page_kptr, 0, PAGE_SIZE);
 
+        // Read data from file into page
         if (vma->file && vma->file->ops && vma->file->ops->read) {
             if (file_off < vma->file->size) {
                 size_t to_read = PAGE_SIZE;
@@ -202,12 +215,14 @@ static bool handle_page_fault(interrupt_frame_t *frame, uint64_t cr2) {
                 vma->file->ops->read(&tmp_file, page_kptr, to_read);
             }
 
+            // If file is read-only, cache page in page cache
             if (is_ro_file) {
                 pagecache_insert(vma->file, file_off, phys);
             }
         }
     }
 
+    // Map page into process address space
     uint64_t pte_flags = PTE_PRESENT | PTE_USER;
     if (vma->flags & VMA_WRITE) {
         pte_flags |= PTE_WRITABLE;
@@ -221,35 +236,57 @@ static bool handle_page_fault(interrupt_frame_t *frame, uint64_t cr2) {
     return true;
 }
 
+
 interrupt_frame_t* interrupt_dispatcher(interrupt_frame_t* frame) {
+    // If the interrupt vector is the reserved vector 0xFF, return the frame as is
     if (frame->vector == 0xFF) {
         return frame;
     }
-    if (frame->vector < 32) {
 
+    // Get the current process
+    process_t* proc = g_current_thread ? g_current_thread->process : NULL;
+    // Determine if the interrupt came from user mode
+    bool from_user = (frame->cs & 0x3) == 0x3;
+
+    // Account CPU time for the current process
+    sched_account_cpu_time(proc, from_user);
+
+    // Handle exceptions 0-31
+    if (frame->vector < 32) {
+        // Get the current CR2 value
         uint64_t cr2 = 0;
         if (frame->vector == 14) {
             __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+            // Try to handle the page fault
             if (handle_page_fault(frame, cr2)) {
                 return frame;
             }
+            // Log the unhandled page fault
             klog_printf("[PAGE FAULT] Unhandled CR2=%#llx RIP=%#llx CS=%#llx RSP=%#llx err=%#llx\n",
                           cr2, frame->rip, frame->cs, frame->rsp, frame->err_code);
+            uint64_t caller_rip = *(uint64_t *)frame->rsp;
+            klog_printf("[PF] Caller RIP: %#llx\n", caller_rip);
             
+            // If the fault occurred in user mode, send a segmentation fault signal
             if ((frame->cs & 0x03) == 0x03 && g_current_thread && g_current_thread->process) {
                 kernel_send_signal(g_current_thread->process, SIGSEGV);
                 sys_exit(128 + SIGSEGV);
             }
+            // Halt the CPU
             hcf();
         } else if (frame->vector == 13) {
+            // Disable interrupts
             cli();
+            // Log the faulting RIP, CS, RFLAGS, RSP, and SS
             klog_printf("Faulting RIP:    %#llx\n", frame->rip);
             klog_printf("Faulting CS:     %#llx\n", frame->cs);
             klog_printf("Faulting RFLAGS: %#llx\n", frame->rflags);
             klog_printf("Faulting RSP:    %#llx\n", frame->rsp);
             klog_printf("Faulting SS:     %#llx\n", frame->ss);
+            // Halt the CPU indefinitely
             for (;;) __asm__ volatile("hlt");
         } else {
+            // Log the CPU exception
             uint64_t cr2 = 0, cr3 = 0;
             __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
             __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
@@ -261,23 +298,35 @@ interrupt_frame_t* interrupt_dispatcher(interrupt_frame_t* frame) {
             hcf();
         }
 
+        // Log the CPU exception
         const char* msg = (frame->vector < 32) ? exception_messages[frame->vector] : "Reserved";
         klog_printf("CPU EXCEPTION: %s on TID %llu\n", msg, g_current_thread ? g_current_thread->tid : 0);
 
+        // Breakpoint for debugging
         bochs_breakpoint();
 
+        // Halt the CPU
         hcf();
     } else if (frame->vector >= 32 && frame->vector < 48) {
+        // Call the appropriate ISR handler if it exists
         if (isr_handlers[frame->vector - 0x20]) {
             isr_handlers[frame->vector - 0x20](frame);
         }
+        // Send End of Interrupt signal to APIC
         apic_eoi();
     }
 
+    // Handle the timer interrupt
     if (frame->vector == 0x20) { // timer
         return sched_schedule(frame);
     }
 
+    // Get the current process
+    proc = g_current_thread ? g_current_thread->process : NULL;
+    // Account CPU time for the current process
+    sched_account_cpu_time(proc, false);
+
+    // Return the original frame
     return frame;
 }
 
@@ -290,6 +339,11 @@ volatile uint64_t g_ticks = 0;
 void apic_timer_handler(interrupt_frame_t* frame) {
     (void)frame;
     g_ticks++;
+    static volatile uint32_t s_fb_flush_ticks = 0;
+    if (++s_fb_flush_ticks >= 16) {
+        s_fb_flush_ticks = 0;
+        terminal_tick();
+    }
 }
 
 void kbd_irq_handler_int(interrupt_frame_t* frame) {
@@ -300,4 +354,21 @@ void kbd_irq_handler_int(interrupt_frame_t* frame) {
 void register_handlers() {
     isr_handlers[0] = apic_timer_handler;
     isr_handlers[1] = kbd_irq_handler_int;
+}
+
+static void irq_simple_trampoline(interrupt_frame_t* frame) {
+    uint8_t irq = (uint8_t)(frame->vector - 0x20);
+    if (irq < 16 && irq_simple_handlers[irq]) {
+        irq_simple_handlers[irq]();
+    }
+}
+
+void irq_register(uint8_t irq, irq_simple_handler_t handler) {
+    if (irq >= 16) return;
+
+    irq_simple_handlers[irq] = handler;
+    isr_handlers[irq] = irq_simple_trampoline;
+
+    /* 32 (0x20) + 11 = 43 (0x2B) */
+    ioapic_route_irq(irq, (uint8_t)(32 + irq), 0);
 }

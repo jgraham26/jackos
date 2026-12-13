@@ -28,3 +28,5 @@ void putpixel(uint64_t x, uint64_t y, color_t color);
 void terminal_clear(void);
 uint16_t terminal_get_rows();
 uint16_t terminal_get_cols();
+void terminal_write(const char *buf, size_t len);
+void terminal_tick();

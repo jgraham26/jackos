@@ -46,6 +46,14 @@ static inline size_t pdpt_index(uintptr_t virt) { return (virt >> 30) & 0x1FF; }
 static inline size_t pd_index(uintptr_t virt)   { return (virt >> 21) & 0x1FF; }
 static inline size_t pt_index(uintptr_t virt)   { return (virt >> 12) & 0x1FF; }
 
+static void vmm_init_pat(void) {
+    uint32_t low, high;
+    __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(0x277));
+    /* PAT0 = WB (0x06), PAT1 = WC (0x01), PAT2 = UC- (0x07), PAT3 = UC (0x00) */
+    low = (low & ~0x0000FF00U) | (0x01U << 8);
+    __asm__ volatile("wrmsr" : : "a"(low), "d"(high), "c"(0x277));
+}
+
 /* Allocates a page table from the statically mapped pool */
 static page_table_t *alloc_table_frame(uintptr_t *phys_out) {
     if (!vmm_dynamic_tables_ready) {
@@ -384,6 +392,7 @@ void vmm_init(void) {
         vmm_map_huge_page(&kernel_pagemap, virt, phys, PTE_WRITABLE);
     }
 
+    vmm_init_pat();
     
     /* 5. Switch to the new architectural kernel page tables */
     vmm_switch_pagemap(&kernel_pagemap);
@@ -700,4 +709,28 @@ void vma_free_list(vma_t *head) {
         kfree(head);
         head = next;
     }
+}
+
+void* vmm_map_mmio(uint64_t phys_addr, size_t size) {
+    if (size == 0) return NULL;
+
+    uintptr_t phys_base   = phys_addr & ~(PAGE_SIZE - 1);
+    uintptr_t page_offset = phys_addr & (PAGE_SIZE - 1);
+    uintptr_t phys_end    = (phys_addr + size + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+
+    static uintptr_t s_mmio_next_virt = 0xffffd00000000000ULL;
+
+    uintptr_t virt_base = s_mmio_next_virt;
+    size_t mapped_bytes = phys_end - phys_base;
+    s_mmio_next_virt += mapped_bytes;
+
+    uint64_t mmio_flags = PTE_WRITABLE | PTE_NOCACHE | PTE_WRITETHROUGH;
+
+    for (uintptr_t off = 0; off < mapped_bytes; off += PAGE_SIZE) {
+        if (vmm_map_page(&kernel_pagemap, virt_base + off, phys_base + off, mmio_flags) != 0) {
+            return NULL;
+        }
+    }
+
+    return (void *)(virt_base + page_offset);
 }

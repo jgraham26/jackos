@@ -61,6 +61,18 @@ static inline void outsw_bulk(uint16_t port, const void *addr, uint32_t count) {
                      : "memory");
 }
 
+static inline uint64_t ata_irq_save(void) {
+    uint64_t flags;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
+    return flags;
+}
+
+static inline void ata_irq_restore(uint64_t flags) {
+    if (flags & (1ULL << 9)) {
+        __asm__ volatile("sti" ::: "memory");
+    }
+}
+
 /* Poll until BSY clears and DRQ sets (or error occurs). */
 static int ata_wait_ready_for_data(void) {
     uint32_t timeout = 100000;
@@ -126,11 +138,15 @@ int ata_init(void) {
 
 int ata_read_sectors(uint32_t lba, uint8_t sector_count, void *buf) {
     if (!buf || sector_count == 0) return -1;
-    if (lba > 0x0FFFFFFF) return -1; /* LBA28 limit */
+    if (lba > 0x0FFFFFFF) return -1;
 
-    if (ata_wait_not_busy() < 0) return -1;
+    uint64_t irq_flags = ata_irq_save();
 
-    /* Select drive + upper 4 bits of LBA (0xE0 = Master + LBA mode) */
+    if (ata_wait_not_busy() < 0) {
+        ata_irq_restore(irq_flags);
+        return -1;
+    }
+
     outb(ATA_PRIMARY_DRIVE_HEAD, 0xE0 | ((lba >> 24) & 0x0F));
     ata_400ns_delay();
 
@@ -144,14 +160,14 @@ int ata_read_sectors(uint32_t lba, uint8_t sector_count, void *buf) {
 
     for (int s = 0; s < sector_count; s++) {
         if (ata_wait_ready_for_data() < 0) {
+            ata_irq_restore(irq_flags);
             return -1;
         }
-
         insw_bulk(ATA_PRIMARY_DATA, dest, 256);
-    
         dest += 256;
     }
-    
+
+    ata_irq_restore(irq_flags);
     return 0;
 }
 
@@ -159,7 +175,12 @@ int ata_write_sectors(uint32_t lba, uint8_t sector_count, const void *buf) {
     if (!buf || sector_count == 0) return -1;
     if (lba > 0x0FFFFFFF) return -1;
 
-    if (ata_wait_not_busy() < 0) return -1;
+    uint64_t irq_flags = ata_irq_save();
+
+    if (ata_wait_not_busy() < 0) {
+        ata_irq_restore(irq_flags);
+        return -1;
+    }
 
     outb(ATA_PRIMARY_DRIVE_HEAD, 0xE0 | ((lba >> 24) & 0x0F));
     ata_400ns_delay();
@@ -174,20 +195,16 @@ int ata_write_sectors(uint32_t lba, uint8_t sector_count, const void *buf) {
 
     for (int s = 0; s < sector_count; s++) {
         if (ata_wait_ready_for_data() < 0) {
+            ata_irq_restore(irq_flags);
             return -1;
         }
-
-        /* Write 256 16-bit words per sector */
-        for (int i = 0; i < 256; i++) {
-            outw(ATA_PRIMARY_DATA, *src++);
-        }
-
-        ata_400ns_delay();
+        outsw_bulk(ATA_PRIMARY_DATA, src, 256);
+        src += 256;
     }
 
-    /* Flush hardware write cache to ensure physical persistence */
-    outb(ATA_PRIMARY_COMMAND, ATA_CMD_CACHE_FLUSH);
-    return ata_wait_not_busy();
+    int res = ata_wait_not_busy();
+    ata_irq_restore(irq_flags);
+    return res;
 }
 
 static int ata_bdev_read(block_device_t *dev, uint64_t lba, uint32_t count, void *buf) {

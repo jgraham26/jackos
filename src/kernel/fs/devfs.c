@@ -219,16 +219,39 @@ static int64_t dev_console_write(vfs_file_t *file, const void *buf, size_t count
     const char *src = (const char *)buf;
     bool onlcr = (s_console_termios.c_oflag & ONLCR) != 0;
 
+    char chunk[256];
+    size_t chunk_len = 0;
+
     for (size_t i = 0; i < count; i++) {
-        if (src[i] == '\f') {
+        char c = src[i];
+
+        if (c == '\f') {
+            if (chunk_len > 0) {
+                terminal_write(chunk, chunk_len);
+                chunk_len = 0;
+            }
             terminal_clear();
             continue;
         }
-        if (src[i] == '\n' && onlcr) {
-            putchar('\r');
+
+        if (c == '\n' && onlcr) {
+            if (chunk_len + 2 > sizeof(chunk)) {
+                terminal_write(chunk, chunk_len);
+                chunk_len = 0;
+            }
+            chunk[chunk_len++] = '\r';
+            chunk[chunk_len++] = '\n';
+        } else {
+            if (chunk_len + 1 > sizeof(chunk)) {
+                terminal_write(chunk, chunk_len);
+                chunk_len = 0;
+            }
+            chunk[chunk_len++] = c;
         }
-        putchar(src[i]);
-        write_serial(src[i]);
+    }
+
+    if (chunk_len > 0) {
+        terminal_write(chunk, chunk_len);
     }
 
     return (int64_t)count;

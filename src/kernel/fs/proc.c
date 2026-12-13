@@ -20,6 +20,7 @@ typedef enum {
     PROC_NODE_VERSION,
     PROC_NODE_MOUNTS,
     PROC_NODE_STAT,
+    PROC_NODE_FILESYSTEMS,
     PROC_NODE_PID_DIR,
     PROC_NODE_PID_STAT,
     PROC_NODE_PID_STATUS,
@@ -87,7 +88,7 @@ static int64_t procfs_file_read(vfs_file_t *file, void *buf, size_t count) {
     if (!file || !file->node || !file->node->priv || !buf) return -EINVAL;
     procfs_priv_t *priv = (procfs_priv_t *)file->node->priv;
 
-    char tmp[512];
+    char tmp[1024];
     size_t len = 0;
 
     switch (priv->type) {
@@ -124,9 +125,7 @@ static int64_t procfs_file_read(vfs_file_t *file, void *buf, size_t count) {
             break;
         }
         case PROC_NODE_MOUNTS: {
-            len = (size_t)snprintf(tmp, sizeof(tmp),
-                "/dev/sda / ext2 rw 0 0\n"
-                "proc /proc proc rw 0 0\n");
+            len = vfs_get_mounts_string(tmp, sizeof(tmp));
             break;
         }
         case PROC_NODE_PID_STAT: {
@@ -211,6 +210,15 @@ static int64_t procfs_file_read(vfs_file_t *file, void *buf, size_t count) {
                 sys_jiffies, idle_jiffies,
                 sys_jiffies, idle_jiffies,
                 procs_running, procs_running);
+            break;
+        }
+        case PROC_NODE_FILESYSTEMS: {
+            len = (size_t)snprintf(tmp, sizeof(tmp),
+                "\text2\n"
+                "\tfat32\n"
+                "\tvfat\n"
+                "nodev\tproc\n"
+                "nodev\tdevfs\n");
             break;
         }
         default:
@@ -305,6 +313,8 @@ static vfs_node_t *procfs_root_lookup(vfs_node_t *dir, const char *name) {
         return procfs_alloc_node("mounts", VFS_FILE, 5, PROC_NODE_MOUNTS, 0, &s_procfs_file_ops);
     if (strcmp(name, "stat") == 0)
         return procfs_alloc_node("stat", VFS_FILE, 6, PROC_NODE_STAT, 0, &s_procfs_file_ops);
+    if (strcmp(name, "filesystems") == 0)
+        return procfs_alloc_node("filesystems", VFS_FILE, 7, PROC_NODE_FILESYSTEMS, 0, &s_procfs_file_ops);
 
     uint64_t pid = 0;
     if (parse_pid_str(name, &pid) && pid > 0) {
@@ -324,16 +334,17 @@ static int procfs_root_readdir(vfs_node_t *dir, uint64_t index, struct vfs_diren
     if (!out) return -EINVAL;
 
     static const struct { const char *name; uint8_t type; uint64_t ino; } static_entries[] = {
-        { ".",       VFS_DIRECTORY, 1 },
-        { "..",      VFS_DIRECTORY, 1 },
-        { "uptime",  VFS_FILE,      2 },
-        { "meminfo", VFS_FILE,      3 },
-        { "version", VFS_FILE,      4 },
-        { "mounts",  VFS_FILE,      5 },
-        {"stat", VFS_FILE, 6}
+        { ".",           VFS_DIRECTORY, 1 },
+        { "..",          VFS_DIRECTORY, 1 },
+        { "uptime",      VFS_FILE,      2 },
+        { "meminfo",     VFS_FILE,      3 },
+        { "version",     VFS_FILE,      4 },
+        { "mounts",      VFS_FILE,      5 },
+        { "stat",        VFS_FILE,      6 },
+        { "filesystems", VFS_FILE,      7 },
     };
 
-    if (index < 7) {
+    if (index < 8) {
         strncpy(out->name, static_entries[index].name, sizeof(out->name) - 1);
         out->name[sizeof(out->name) - 1] = '\0';
         out->type  = static_entries[index].type;
@@ -341,7 +352,7 @@ static int procfs_root_readdir(vfs_node_t *dir, uint64_t index, struct vfs_diren
         return 0;
     }
 
-    uint64_t target_idx = index - 7;
+    uint64_t target_idx = index - 8;
     uint64_t flags = spinlock_irqsave(&s_sched_lock);
     process_t *curr = g_process_list_head;
     uint64_t i = 0;
