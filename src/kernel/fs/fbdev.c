@@ -1,12 +1,14 @@
 #include "fs/fbdev.h"
 #include "fs/vfs.h"
 #include "boot/bootinfo.h"
-#include "mem/kheap.h"
+#include "drivers/klog.h"
 #include "mem/vmm.h"
 #include "fs/devfs.h"
 #include "mem/uaccess.h"
 #include <string.h>
 #include <errno.h>
+#include "drivers/terminal.h"
+#include "drivers/ps2_kbd.h"
 
 static uintptr_t s_fb_phys   = 0;
 static uint8_t  *s_fb_virt   = NULL;
@@ -86,7 +88,15 @@ static int64_t fbdev_ioctl(vfs_file_t *file, uint64_t request, void* arg) {
         return 0;
     }
 
-    return -EINVAL;
+    if (request == FBIOPUTCMAP || request == FBIOBLANK) {
+        return 0;
+    }
+
+    if (request == 0x4605 || request == 0x4611) {
+        return 0;
+    }
+
+    return -ENOTTY;
 }
 
 static int fbdev_mmap(vfs_node_t *node, vmm_pagemap_t *pagemap, uintptr_t vaddr,
@@ -98,7 +108,7 @@ static int fbdev_mmap(vfs_node_t *node, vmm_pagemap_t *pagemap, uintptr_t vaddr,
     size_t pages = (len + PAGE_SIZE - 1) / PAGE_SIZE;
     for (size_t i = 0; i < pages; i++) {
         uintptr_t phys = s_fb_phys + offset + (i * PAGE_SIZE);
-        if (vmm_map_page(pagemap, vaddr + (i * PAGE_SIZE), phys, pte_flags | PTE_USER) != 0) {
+        if (vmm_map_page(pagemap, vaddr + (i * PAGE_SIZE), phys, pte_flags | PTE_USER | PTE_WRITETHROUGH) != 0) {
             return -ENOMEM;
         }
     }
@@ -123,9 +133,8 @@ void fbdev_init(void) {
     s_fb_size   = (size_t)s_fb_pitch * (size_t)s_fb_height;
     s_fb_virt   = (uint8_t *)hhdm_physical_to_virtual(s_fb_phys);
 
-    vfs_node_t *fb0 = (vfs_node_t *)kmalloc(sizeof(vfs_node_t));
-    if (!fb0) return;
-    memset(fb0, 0, sizeof(vfs_node_t));
+    klog_printf("[FBDEV] %ux%u pitch=%u bpp=%u size=%zu phys=%#lx\n",
+            s_fb_width, s_fb_height, s_fb_pitch, s_fb_bpp, s_fb_size, s_fb_phys);
 
     devfs_register_device("fb0", &s_fbdev_ops, NULL); /* Or add to your devfs device list */
 }

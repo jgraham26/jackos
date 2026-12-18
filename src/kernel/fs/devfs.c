@@ -3,11 +3,13 @@
 #include "drivers/klog.h"
 #include "fs/vfs.h"
 #include "fs/bdev.h"
+#include "kernel.h"
 #include "mem/kheap.h"
 #include "drivers/serial.h"
 #include "drivers/ps2_kbd.h"
 #include "sched/sched.h"
 #include "drivers/terminal.h"
+#include "drivers/vt.h"
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
@@ -19,6 +21,16 @@ static vfs_node_t    g_devfs_root;
 /* Defined in vfs.c */
 extern vfs_node_t *s_root_node;
 extern const vfs_ops_t s_bdev_node_ops;
+
+static uint16_t s_active_vt = 1;
+static int s_kb_mode = K_XLATE;
+static struct vt_mode s_vt_mode = {
+    .mode = VT_AUTO,
+    .waitv = 0,
+    .relsig = 0,
+    .acqsig = 0,
+    .frsig = 0,
+};
 
 static struct termios s_console_termios = {
     .c_iflag = ICRNL,
@@ -162,7 +174,6 @@ static int64_t dev_serial_write(vfs_file_t *file, const void *buf, size_t count)
 /* --- /dev/console --- */
 
 static int64_t dev_console_read(vfs_file_t *file, void *buf, size_t count) {
-    (void)file;
     if (!buf || count == 0) return 0;
 
     char *dest = (char *)buf;
@@ -171,10 +182,49 @@ static int64_t dev_console_read(vfs_file_t *file, void *buf, size_t count) {
     bool icanon = (s_console_termios.c_lflag & ICANON) != 0;
     bool icrnl  = (s_console_termios.c_iflag & ICRNL) != 0;
 
+    bool is_console = (file && file->node &&
+                       (strcmp(file->node->name, "console") == 0 ||
+                        strcmp(file->node->name, "tty") == 0));
+
+    /*
+     * When Xorg owns the display (K_RAW/K_MEDIUMRAW or KD_GRAPHICS),
+     * block/yield background readers on /dev/console so the shell does not
+     * steal keystrokes or echo behind the X server.
+     */
+    if (s_kb_mode == K_RAW || s_kb_mode == K_MEDIUMRAW || terminal_get_graphics_mode()) {
+        if (is_console) {
+            if (file && (file->flags & O_NONBLOCK)) return -EAGAIN;
+            while (s_kb_mode == K_RAW || s_kb_mode == K_MEDIUMRAW || terminal_get_graphics_mode()) {
+                if (g_current_thread && g_current_thread->process &&
+                    (g_current_thread->process->sig_pending & ~g_current_thread->process->sig_blocked)) {
+                    return -EINTR;
+                }
+                sched_yield();
+            }
+        } else {
+            while (read_bytes < count) {
+                int sc = kbd_get_raw_nonblock();
+                if (sc == -1) {
+                    if (read_bytes > 0) break;
+                    if (file && (file->flags & O_NONBLOCK)) return -EAGAIN;
+                    if (g_current_thread && g_current_thread->process &&
+                        (g_current_thread->process->sig_pending & ~g_current_thread->process->sig_blocked)) {
+                        return -EINTR;
+                    }
+                    sched_yield();
+                    continue;
+                }
+                dest[read_bytes++] = (char)(uint8_t)sc;
+            }
+            return (int64_t)read_bytes;
+        }
+    }
+
     while (read_bytes < count) {
         int ch = kbd_getchar_nonblock();
         if (ch == -1) {
             if (!icanon && read_bytes > 0) break;
+            if (file && (file->flags & O_NONBLOCK)) return -EAGAIN;
             if (g_current_thread && g_current_thread->process &&
                 (g_current_thread->process->sig_pending & ~g_current_thread->process->sig_blocked)) {
                 return (read_bytes > 0) ? (int64_t)read_bytes : -EINTR;
@@ -272,7 +322,7 @@ static int64_t dev_console_ioctl(vfs_file_t *file, uint64_t request, void *arg) 
             if (!arg) return -EFAULT;
             memcpy(&s_console_termios, arg, sizeof(struct termios));
             klog_printf("[TTY] TCSETS lflag=%#x iflag=%#x\n",
-                          s_console_termios.c_lflag, s_console_termios.c_iflag);            memcpy(&s_console_termios, arg, sizeof(struct termios));
+                          s_console_termios.c_lflag, s_console_termios.c_iflag);
             return 0;
 
         case TIOCGWINSZ: {
@@ -303,6 +353,91 @@ static int64_t dev_console_ioctl(vfs_file_t *file, uint64_t request, void *arg) 
 
         case TIOCSWINSZ:
             return 0;
+
+        case VT_OPENQRY: {
+            if (!arg) return -EFAULT;
+            /* Return VT 2 (or 1) as the first free virtual terminal */
+            *(int *)arg = 2;
+            return 0;
+        }
+
+        case VT_GETSTATE: {
+            if (!arg) return -EFAULT;
+            struct vt_stat *st = (struct vt_stat *)arg;
+            st->v_active = s_active_vt;
+            st->v_signal = 0;
+            st->v_state = (uint16_t)(1U << s_active_vt);
+            return 0;
+        }
+
+        case VT_ACTIVATE: {
+            int vt = (int)(uintptr_t)arg;
+            if (vt < 1 || vt > 12) return -EINVAL;
+            s_active_vt = (uint16_t)vt;
+            return 0;
+        }
+
+        case VT_WAITACTIVE: {
+            int vt = (int)(uintptr_t)arg;
+            if (vt < 1 || vt > 12) return -EINVAL;
+            s_active_vt = (uint16_t)vt;
+            return 0;
+        }
+
+        case VT_GETMODE: {
+            if (!arg) return -EFAULT;
+            memcpy(arg, &s_vt_mode, sizeof(struct vt_mode));
+            return 0;
+        }
+
+        case VT_SETMODE: {
+            if (!arg) return -EFAULT;
+            memcpy(&s_vt_mode, arg, sizeof(struct vt_mode));
+            return 0;
+        }
+
+        case VT_RELDISP: {
+            /* Acknowledge VT switch release/acquisition */
+            return 0;
+        }
+
+        case KDSETMODE: {
+            int mode = (int)(uintptr_t)arg;
+            if (mode != KD_TEXT && mode != KD_GRAPHICS) return -EINVAL;
+            terminal_set_graphics_mode(mode == KD_GRAPHICS);
+            klog_printf("[TTY] KDSETMODE -> %s\n", mode == KD_GRAPHICS ? "KD_GRAPHICS" : "KD_TEXT");
+            return 0;
+        }
+
+        case KDGETMODE: {
+            if (!arg) return -EFAULT;
+            *(int *)arg = terminal_get_graphics_mode() ? KD_GRAPHICS : KD_TEXT;
+            return 0;
+        }
+
+        case KDSKBMODE: {
+            int mode = (int)(uintptr_t)arg;
+            if (mode != K_RAW && mode != K_XLATE && mode != K_MEDIUMRAW && mode != K_UNICODE) {
+                return -EINVAL;
+            }
+
+            s_kb_mode = mode;
+            kbd_set_raw_mode(mode == K_RAW || mode == K_MEDIUMRAW);
+            klog_printf("[TTY] KDSKBMODE -> %d\n", mode);
+            return 0;
+        }
+
+        case KDGKBMODE: {
+            if (!arg) return -EFAULT;
+            *(int *)arg = s_kb_mode;
+            return 0;
+        }
+
+        case KDGKBTYPE: {
+            if (!arg) return -EFAULT;
+            *(char *)arg = KB_101;
+            return 0;
+        }
 
         default:
             return -25; /* -ENOTTY */
@@ -526,4 +661,12 @@ void devfs_init(void) {
     devfs_register_device("serial",  &dev_serial_ops,  NULL);
     devfs_register_device("console", &dev_console_ops, NULL);
     devfs_register_device("tty",     &dev_console_ops, NULL);
+    devfs_register_device("tty0",    &dev_console_ops, NULL);
+    devfs_register_device("tty1",    &dev_console_ops, NULL);
+    devfs_register_device("tty2",    &dev_console_ops, NULL);
+    devfs_register_device("tty3",    &dev_console_ops, NULL);
+    devfs_register_device("tty4",    &dev_console_ops, NULL);
+    devfs_register_device("tty5",    &dev_console_ops, NULL);
+    devfs_register_device("tty6",    &dev_console_ops, NULL);
+    devfs_register_device("tty7",    &dev_console_ops, NULL);
 }

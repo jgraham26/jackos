@@ -1,6 +1,7 @@
 #include "cpu/idt.h"
 #include "cpu/apic.h"
 #include "drivers/ps2_kbd.h"
+#include "drivers/ps2_mouse.h"
 #include "drivers/terminal.h"
 #include "fs/vfs.h"
 #include "kernel.h"
@@ -262,8 +263,8 @@ interrupt_frame_t* interrupt_dispatcher(interrupt_frame_t* frame) {
                 return frame;
             }
             // Log the unhandled page fault
-            klog_printf("[PAGE FAULT] Unhandled CR2=%#llx RIP=%#llx CS=%#llx RSP=%#llx err=%#llx\n",
-                          cr2, frame->rip, frame->cs, frame->rsp, frame->err_code);
+            klog_printf("[PF] pid=%llu comm='%s' cr2=0x%llx rip=0x%llx err=0x%llx\n",
+                        proc->pid, proc->comm, cr2, frame->rip, frame->err_code);
             uint64_t caller_rip = *(uint64_t *)frame->rsp;
             klog_printf("[PF] Caller RIP: %#llx\n", caller_rip);
             

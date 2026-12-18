@@ -277,6 +277,11 @@ static vfs_node_t *ext2_create_vfs_node(ext2_fs_t *fs, uint32_t ino, const char 
     ext2_inode_t inode;
     if (ext2_read_inode(fs, ino, &inode) != 0) return NULL;
 
+    if (strcmp(name, "sleep") == 0 || strcmp(name, "busybox") == 0) {
+    klog_printf("[EXT2] name='%s' ino=%u mode=0x%x size=%u (0x%x) blocks=%u\n",
+                name, ino, inode.i_mode, inode.i_size, inode.i_size, inode.i_blocks);
+    }
+
     vfs_node_t *node = (vfs_node_t *)kmalloc(sizeof(vfs_node_t));
     ext2_node_priv_t *priv = (ext2_node_priv_t *)kmalloc(sizeof(ext2_node_priv_t));
     if (!node || !priv) {
@@ -701,10 +706,6 @@ static int64_t ext2_node_write(vfs_file_t *file, const void *buf, size_t count) 
     ext2_node_priv_t *priv = (ext2_node_priv_t *)file->node->priv;
     ext2_fs_t *fs = priv->fs;
     const uint8_t *src = (const uint8_t *)buf;
-
-    if (g_current_thread->process->pid > 2) {
-        klog_printf("[WRITE] off=%llu len=%zu i_size=%u\n", file->offset, count, priv->inode.i_size);
-    }
 
     uint8_t *block_buf = NULL;
     size_t bytes_written = 0;
@@ -1395,6 +1396,43 @@ static int ext2_node_truncate(vfs_node_t *node, uint64_t length) {
     return 0;
 }
 
+static int ext2_node_link(vfs_node_t *parent, const char *name, vfs_node_t *target) {
+    if (!parent || !parent->priv || !name || !target || !target->priv) {
+        return -EINVAL;
+    }
+    if (target->flags & VFS_DIRECTORY) {
+        return -EPERM;
+    }
+
+    /* Reject cross-device links (target must belong to the same ext2_fs_t) */
+    ext2_node_priv_t *ppriv = (ext2_node_priv_t *)parent->priv;
+    ext2_node_priv_t *tpriv = (ext2_node_priv_t *)target->priv;
+    if (ppriv->fs != tpriv->fs) {
+        return -EXDEV;
+    }
+
+    ext2_fs_t *fs = ppriv->fs;
+
+    /* Re-read target inode from disk so i_links_count is authoritative */
+    ext2_inode_t target_inode;
+    if (ext2_read_inode(fs, tpriv->ino, &target_inode) != 0) {
+        return -EIO;
+    }
+
+    uint8_t file_type = (target->flags & VFS_SYMLINK) ? EXT2_FT_SYMLINK : EXT2_FT_REG_FILE;
+
+    if (ext2_add_dir_entry(fs, &ppriv->inode, ppriv->ino, tpriv->ino, name, file_type) != 0) {
+        return -ENOSPC;
+    }
+
+    target_inode.i_links_count++;
+    ext2_write_inode(fs, tpriv->ino, &target_inode);
+    tpriv->inode = target_inode;
+
+    ext2_write_inode(fs, ppriv->ino, &ppriv->inode);
+    return 0;
+}
+
 static const vfs_ops_t s_ext2_dir_ops = {
     .open     = NULL,
     .close    = NULL,
@@ -1409,4 +1447,5 @@ static const vfs_ops_t s_ext2_dir_ops = {
     .rmdir    = ext2_node_rmdir,
     .rename   = ext2_node_rename,
     .truncate = ext2_node_truncate,
+    .link     = ext2_node_link,
 };

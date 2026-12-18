@@ -100,3 +100,8 @@ int64_t sys_getsockname(int fd, void *addr, uint32_t *addrlen);
 int64_t sys_getpeername(int fd, void *addr, uint32_t *addrlen);
 int64_t sys_sendmsg(int fd, const void *msg_user, int flags);
 int64_t sys_recvmsg(int fd, void *msg_user, int flags);
+int64_t sys_listen(int fd, int backlog);
+int64_t sys_accept(int fd, void *addr, uint32_t *addrlen);
+int64_t sys_accept4(int fd, void *addr, uint32_t *addrlen, int flags);
+int64_t sys_shutdown(int fd, int how);
+int64_t sys_socketpair(int domain, int type, int protocol, int *sv);

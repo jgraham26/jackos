@@ -308,3 +308,28 @@ void *memmove(void *dst, const void *src, size_t n) {
 
     return dst;
 }
+
+char* strstr(const char* haystack, const char* needle) {
+    if (*needle == '\0') {
+        return (char*)haystack;
+    }
+
+    size_t needle_len = strlen(needle);
+    char first_char = needle[0];
+
+    // If needle is a single character, just use strchr directly
+    if (needle_len == 1) {
+        return strchr(haystack, (int)first_char);
+    }
+
+    const char* p = haystack;
+    while ((p = strchr(p, (int)first_char)) != NULL) {
+        // Compare the remaining characters
+        if (memcmp(p + 1, needle + 1, needle_len - 1) == 0) {
+            return (char*)p;
+        }
+        p++;
+    }
+
+    return NULL;
+}

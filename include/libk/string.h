@@ -14,3 +14,4 @@ char *strchr(const char *s, int c);
 char *strncat(char *dest, const char *src, size_t n);
 char *strrchr(const char *s, int c);
 void *memmove(void *dest, const void *src, size_t n);
+char* strstr(const char* haystack, const char* needle);

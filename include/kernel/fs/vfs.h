@@ -52,6 +52,7 @@ typedef struct vfs_ops {
     int (*rename)(struct vfs_node *old_parent, const char *old_name, struct vfs_node *new_parent, const char *new_name);
     int (*truncate)(struct vfs_node *node, uint64_t length);
     int (*mmap)(struct vfs_node *node, vmm_pagemap_t *pagemap, uintptr_t vaddr, size_t len, uint64_t pte_flags, uint64_t offset);
+    int (*link)(struct vfs_node *parent, const char *name, struct vfs_node *target);
 } vfs_ops_t;
 
 typedef struct vfs_node {
@@ -116,3 +117,4 @@ int vfs_mount_bdev(const char *target, const char *bdev_name, vfs_node_t *(*fs_m
 size_t vfs_get_mounts_string(char *buf, size_t max_len);
 int vfs_mount_ex(const char *source, const char *path, const char *fstype, vfs_node_t *fs_root);
 int vfs_umount(const char* path);
+int vfs_link(const char *oldpath, const char *newpath);

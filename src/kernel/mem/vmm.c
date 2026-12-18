@@ -669,7 +669,6 @@ void vma_remove(process_t *proc, uintptr_t start, uintptr_t end) {
             curr = &v->next;
         } else if (start <= v->start) {
             /* Trim left side */
-            v->start = end;
             curr = &v->next;
             if (v->file) {
                 v->file_offset += (end - v->start);

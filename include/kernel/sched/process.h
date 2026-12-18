@@ -102,3 +102,5 @@ int64_t sys_wait4(int64_t pid, int *wstatus, int options, void *rusage);
 int64_t sys_exit(int status);
 int64_t sys_execve(const char *path, char *const argv[], char *const envp[], syscall_saved_regs_t *regs);
 int64_t sys_getrusage(int who, void *rusage);
+
+#define USER_STACK_MAX_SIZE (8 * 1024 * 1024)

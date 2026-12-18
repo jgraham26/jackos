@@ -24,6 +24,8 @@ static uint8_t *s_backbuffer = NULL;  /* Cached RAM shadow buffer (never read fr
 static uint64_t s_dirty_y0 = UINT64_MAX;
 static uint64_t s_dirty_y1 = 0;
 
+static bool s_graphics_mode = false;
+
 /* Stateful ANSI CSI parser state */
 typedef enum {
     ANSI_NORMAL = 0,
@@ -43,7 +45,7 @@ static inline void mark_dirty(uint64_t y0, uint64_t y1) {
 }
 
 static void terminal_flush_dirty(void) {
-    if (!s_vram_fb || !s_backbuffer || s_dirty_y0 >= s_dirty_y1) {
+    if (s_graphics_mode || !s_vram_fb || !s_backbuffer || s_dirty_y0 >= s_dirty_y1) {
         s_dirty_y0 = UINT64_MAX;
         s_dirty_y1 = 0;
         return;
@@ -151,14 +153,12 @@ void init_terminal(const struct boot_info *info) {
                      PTE_PRESENT | PTE_WRITABLE | PTE_WRITETHROUGH);
     }
 
-
     size_t fb_pages = (size_t)((total_size + PAGE_SIZE - 1) / PAGE_SIZE);
     uintptr_t bb_phys = pmm_alloc_frames(fb_pages);
     if (!bb_phys) {
         klog_printf("[TERM] Panic: Failed to allocate %llu pages for backbuffer!\n", (uint64_t)fb_pages);
         hcf();
     }
-
 
     s_vram_fb = (uint8_t *)hhdm_physical_to_virtual(fb->addr);
     s_backbuffer = (uint8_t*)hhdm_physical_to_virtual(bb_phys);
@@ -301,6 +301,7 @@ static void terminal_backspace(void) {
 
 void terminal_clear(void) {
     if (!video_info.framebuffer) return;
+    if (s_graphics_mode) return;
 
     cursor_hide();
 
@@ -506,7 +507,7 @@ static void putchar_internal(char c) {
 }
 
 void terminal_tick() {
-    if (!s_vram_fb || !s_backbuffer || s_dirty_y0 >= s_dirty_y1) {
+    if (s_graphics_mode || !s_vram_fb || !s_backbuffer || s_dirty_y0 >= s_dirty_y1) {
         s_dirty_y0 = UINT64_MAX;
         s_dirty_y1 = 0;
         return;
@@ -540,6 +541,7 @@ void puts(const char *str) {
 }
 
 void terminal_write(const char *buf, size_t len) {
+    if (s_graphics_mode) return;
     if (!buf || len == 0) return;
     cursor_hide();
     for (size_t i = 0; i < len; i++) {
@@ -554,4 +556,19 @@ uint16_t terminal_get_cols() {
 
 uint16_t terminal_get_rows() {
     return (uint16_t)(video_info.height / FONT_HEIGHT);
+}
+
+void terminal_set_graphics_mode(bool enabled) {
+    if (s_graphics_mode == enabled) return;
+    s_graphics_mode = enabled;
+
+    if (!enabled) {
+        /* Returning to KD_TEXT: restore console contents to VRAM */
+        mark_dirty(0, video_info.height);
+        terminal_flush_dirty();
+    }
+}
+
+bool terminal_get_graphics_mode(void) {
+    return s_graphics_mode;
 }

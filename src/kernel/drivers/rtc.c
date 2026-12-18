@@ -27,9 +27,16 @@ static inline uint8_t cmos_read(uint8_t reg) {
 }
 
 static inline bool rtc_is_updating(void) {
+    /* Check if the RTC is currently updating the time */
     return (cmos_read(RTC_REG_STATUS_A) & 0x80) != 0;
 }
 
+/**
+ * Convert a BCD (Binary-Coded Decimal) value to a binary value.
+ *
+ * @param val the BCD value to convert
+ * @return the binary value
+ */
 static inline uint8_t bcd_to_bin(uint8_t val) {
     return (uint8_t)((val & 0x0F) + ((val >> 4) * 10));
 }
@@ -92,6 +99,12 @@ void rtc_read_time(rtc_time_t *out) {
     *out = t1;
 }
 
+/**
+ * Determine if a given year is a leap year.
+ *
+ * @param year the year to check
+ * @return true if the year is a leap year, false otherwise
+ */
 static bool is_leap_year(uint16_t year) {
     return ((year % 4 == 0) && (year % 100 != 0)) || (year % 400 == 0);
 }

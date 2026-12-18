@@ -1,0 +1,1 @@
+cmd_networking/lib.a := rm -f networking/lib.a; x86_64-jackos-ar  rcs networking/lib.a networking/ip.o networking/nslookup.o networking/parse_pasv_epsv.o networking/ping.o networking/route.o networking/wget.o

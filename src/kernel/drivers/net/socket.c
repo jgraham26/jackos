@@ -1,11 +1,16 @@
 #include "net/socket.h"
 #include "cpu/idt.h"
+#include "fs/vfs.h"
+#include "mem/uaccess.h"
 #include "net/net.h"
 #include "mem/kheap.h"
+#include "net/unix_sock.h"
 #include "sched/process.h"
 #include "sched/sched.h"
 #include "net/tcp.h"
 #include "cpu/syscall.h"
+#include "stddef.h"
+#include <stdint.h>
 #include <string.h>
 #include <errno.h>
 
@@ -16,6 +21,12 @@ static uint16_t g_next_ephemeral_port = 49152;
 
 void socket_init() {
     memset(g_sockets, 0, sizeof(g_sockets));
+}
+
+static vfs_file_t *get_file_from_fd(int fd) {
+    if (!g_current_thread || !g_current_thread->process) return NULL;
+    if (fd < 0 || fd >= MAX_FDS) return NULL;
+    return g_current_thread->process->fd_table[fd];
 }
 
 static uint16_t alloc_ephemeral_port(void) {
@@ -277,6 +288,25 @@ static socket_t *get_socket_from_fd(int fd, vfs_file_t **out_file) {
 }
 
 int64_t sys_sendmsg(int fd, const void *msg_user, int flags) {
+    vfs_file_t *f = get_file_from_fd(fd);
+    if (!f) return -EBADF;
+    if (unix_is_socket_file(f)) {
+        struct k_msghdr msg;
+        if (!msg_user || copy_from_user(&msg, msg_user, sizeof(msg)) != 0) return -EFAULT;
+        if (msg.msg_iovlen > 16) return -EMSGSIZE;
+        int64_t total_sent = 0;
+        for (size_t i = 0; i < msg.msg_iovlen; i++) {
+            iovec_t iov;
+            if (copy_from_user(&iov, &msg.msg_iov[i], sizeof(iov)) != 0) return -EFAULT;
+            if (iov.iov_len == 0) continue;
+            int64_t n = unix_socket_sendto(f, iov.iov_base, iov.iov_len, flags, NULL, 0);
+            if (n < 0) return total_sent > 0 ? total_sent : n;
+            total_sent += n;
+            if ((size_t)n < iov.iov_len) break;
+        }
+        return total_sent;
+    }
+
     vfs_file_t *file = NULL;
     socket_t *sock = get_socket_from_fd(fd, &file);
     if (!sock) return -ENOTSOCK;
@@ -312,6 +342,28 @@ int64_t sys_sendmsg(int fd, const void *msg_user, int flags) {
 }
 
 int64_t sys_recvmsg(int fd, void *msg_user, int flags) {
+    vfs_file_t *f = get_file_from_fd(fd);
+    if (!f) return -EBADF;
+    if (unix_is_socket_file(f)) {
+        struct k_msghdr msg;
+        if (!msg_user || copy_from_user(&msg, msg_user, sizeof(msg)) != 0) return -EFAULT;
+        if (msg.msg_iovlen > 16) return -EMSGSIZE;
+        int64_t total_read = 0;
+        for (size_t i = 0; i < msg.msg_iovlen; i++) {
+            iovec_t iov;
+            if (copy_from_user(&iov, &msg.msg_iov[i], sizeof(iov)) != 0) return -EFAULT;
+            if (iov.iov_len == 0) continue;
+            int64_t n = unix_socket_recvfrom(f, iov.iov_base, iov.iov_len, flags, NULL, NULL);
+            if (n < 0) return total_read > 0 ? total_read : n;
+            total_read += n;
+            if ((size_t)n < iov.iov_len) break;
+        }
+        msg.msg_flags = 0;
+        msg.msg_namelen = 0;
+        if (copy_to_user(msg_user, &msg, sizeof(msg)) != 0) return -EFAULT;
+        return total_read;
+    }
+
     vfs_file_t *file = NULL;
     socket_t *sock = get_socket_from_fd(fd, &file);
     if (!sock) return -ENOTSOCK;
@@ -365,8 +417,33 @@ int64_t sys_recvmsg(int fd, void *msg_user, int flags) {
     return n;
 }
 
+static int alloc_fd_for_current_proc(vfs_file_t *f, uint8_t fd_flags) {
+    if (!g_current_thread || !g_current_thread->process || !f) {
+        return -ESRCH;
+    } 
+
+    process_t *proc = g_current_thread->process;
+
+    for (int i = 0; i < MAX_FDS; i++) {
+        if (!proc->fd_table[i]) {
+            proc->fd_table[i] = f;
+            proc->fd_flags[i] = fd_flags;
+            return i;
+        }
+    }
+    return -EMFILE;
+}
+
 int64_t sys_socket(int domain, int type, int protocol) {
-    /* Allow AF_INET6 so musl's dual-stack DNS resolver can query IPv4-mapped servers */
+    if (domain == AF_UNIX) {
+        vfs_file_t *f = NULL;
+        int64_t rc = unix_socket_create(type, protocol, &f);
+        if (rc < 0) return rc;
+        int fd = alloc_fd_for_current_proc(f, (type & 02000000) ? FD_CLOEXEC : 0);
+        if (fd < 0) { vfs_close(f); return fd; }
+        return fd;
+    }
+
     if (domain != AF_INET && domain != AF_INET6) return -EAFNOSUPPORT;
 
     bool nonblock = (type & SOCK_NONBLOCK) != 0;
@@ -444,6 +521,12 @@ int64_t sys_socket(int domain, int type, int protocol) {
 }
 
 int64_t sys_bind(int fd, const void *addr, uint32_t addrlen) {
+    vfs_file_t *f = get_file_from_fd(fd);
+    if (!f) return -EBADF;
+    if (unix_is_socket_file(f)) {
+        return unix_socket_bind(f, addr, addrlen);
+    }
+
     socket_t *sock = get_socket_from_fd(fd, NULL);
     if (!sock) return -ENOTSOCK;
 
@@ -458,6 +541,12 @@ int64_t sys_bind(int fd, const void *addr, uint32_t addrlen) {
 }
 
 int64_t sys_connect(int fd, const void *addr, uint32_t addrlen) {
+    vfs_file_t *f = get_file_from_fd(fd);
+    if (!f) return -EBADF;
+    if (unix_is_socket_file(f)) {
+        return unix_socket_connect(f, addr, addrlen);
+    }
+
     socket_t *sock = get_socket_from_fd(fd, NULL);
     if (!sock) return -ENOTSOCK;
 
@@ -480,8 +569,89 @@ int64_t sys_connect(int fd, const void *addr, uint32_t addrlen) {
     return 0;
 }
 
-int64_t sys_sendto(int fd, const void *buf, size_t len, int flags,
-                   const void *dest_addr, uint32_t addrlen) {
+int64_t sys_socketpair(int domain, int type, int protocol, int *sv) {
+    if (domain != AF_UNIX) return -EAFNOSUPPORT;
+    if (!sv || !validate_user_buffer(sv, 2 * sizeof(int))) return -EFAULT;
+    
+    vfs_file_t *fa = NULL, *fb = NULL;
+    int64_t rc = unix_socket_pair(type, protocol, &fa, &fb);
+    if (rc < 0) return rc;
+
+    uint8_t cloexec = (type & 02000000) ? FD_CLOEXEC : 0;
+    int fd0 = alloc_fd_for_current_proc(fa, cloexec);
+    int fd1 = (fd0 >= 0) ? alloc_fd_for_current_proc(fb, cloexec) : -EMFILE;
+    if (fd0 < 0 || fd1 < 0) {
+        if (fd0 >= 0) sys_close(fd0); else vfs_close(fa);
+        vfs_close(fb);
+        return -EMFILE;
+    }
+    sv[0] = fd0;
+    sv[1] = fd1;
+    return 0;
+}
+
+int64_t sys_listen(int fd, int backlog) {
+    vfs_file_t *f = get_file_from_fd(fd);
+    if (!f) return -EBADF;
+    if (unix_is_socket_file(f)) {
+        return unix_socket_listen(f, backlog);
+    }
+    return -EOPNOTSUPP;
+}
+
+int64_t sys_accept4(int fd, void *addr, uint32_t *addrlen, int flags) {
+    vfs_file_t *f = get_file_from_fd(fd);
+    if (!f) return -EBADF;
+    if (!unix_is_socket_file(f)) return -EOPNOTSUPP;
+
+    uint64_t k_addrlen = 0;
+    uint8_t k_addr[sizeof(struct sockaddr_un)];
+    if (addr && addrlen) {
+        if (copy_from_user(&k_addrlen, addrlen, sizeof(uint32_t)) != 0) return -EFAULT;
+        if (k_addrlen > sizeof(k_addr)) k_addrlen = sizeof(k_addr);
+    }
+
+    vfs_file_t *accepted = NULL;
+    int64_t rc = unix_socket_accept(f, (addr && addrlen) ? k_addr : NULL,
+                                    (addr && addrlen) ? &k_addrlen : NULL,
+                                    flags, &accepted);
+    if (rc < 0) return rc;
+
+    uint8_t cloexec = (flags & 02000000 /* SOCK_CLOEXEC */) ? FD_CLOEXEC : 0;
+    int new_fd = alloc_fd_for_current_proc(accepted, cloexec);
+    if (new_fd < 0) {
+        vfs_close(accepted);
+        return new_fd;
+    }
+
+    if (addr && addrlen) {
+        uint32_t out_len = (uint32_t)k_addrlen;
+        if (copy_to_user(addr, k_addr, out_len) != 0) return -EFAULT;
+        if (copy_to_user(addrlen, &out_len, sizeof(uint32_t)) != 0) return -EFAULT;
+    }
+    return new_fd;
+}
+
+int64_t sys_accept(int fd, void *addr, uint32_t *addrlen) {
+    return sys_accept4(fd, addr, addrlen, 0);
+}
+
+int64_t sys_shutdown(int fd, int how) {
+    vfs_file_t *f = get_file_from_fd(fd);
+    if (!f) return -EBADF;
+    if (unix_is_socket_file(f)) {
+        return unix_socket_shutdown(f, how);
+    }
+    return -EOPNOTSUPP;
+}
+
+int64_t sys_sendto(int fd, const void *buf, size_t len, int flags, const void *dest_addr, uint32_t addrlen) {
+    vfs_file_t *f = get_file_from_fd(fd);
+    if (!f) return -EBADF;
+    if (unix_is_socket_file(f)) {
+        return unix_socket_sendto(f, buf, len, flags, dest_addr, addrlen);
+    }
+
     vfs_file_t *file = NULL;
     socket_t *sock = get_socket_from_fd(fd, &file);
     if (!sock) return -ENOTSOCK;
@@ -489,8 +659,26 @@ int64_t sys_sendto(int fd, const void *buf, size_t len, int flags,
     return sys_sendto_internal(sock, buf, len, flags, dest_addr, addrlen);
 }
 
-int64_t sys_recvfrom(int fd, void *buf, size_t len, int flags,
-                     void *src_addr, uint32_t *addrlen) {
+int64_t sys_recvfrom(int fd, void *buf, size_t len, int flags, void *src_addr, uint32_t *addrlen) {
+    vfs_file_t *f = get_file_from_fd(fd);
+    if (!f) return -EBADF;
+    if (unix_is_socket_file(f)) {
+        uint64_t k_len = 0;
+        uint64_t *k_len_ptr = NULL;
+        if (addrlen) {
+            uint32_t u_len = 0;
+            if (copy_from_user(&u_len, addrlen, sizeof(uint32_t)) != 0) return -EFAULT;
+            k_len = u_len;
+            k_len_ptr = &k_len;
+        }
+        int64_t rc = unix_socket_recvfrom(f, buf, len, flags, src_addr, k_len_ptr);
+        if (rc >= 0 && addrlen) {
+            uint32_t out_len = (uint32_t)k_len;
+            if (copy_to_user(addrlen, &out_len, sizeof(uint32_t)) != 0) return -EFAULT;
+        }
+        return rc;
+    }
+
     vfs_file_t *file = NULL;
     socket_t *sock = get_socket_from_fd(fd, &file);
     if (!sock) return -ENOTSOCK;
@@ -500,11 +688,27 @@ int64_t sys_recvfrom(int fd, void *buf, size_t len, int flags,
 
 int64_t sys_setsockopt(int fd, int level, int optname, const void *optval, uint32_t optlen) {
     (void)level; (void)optname; (void)optval; (void)optlen;
+    vfs_file_t *f = get_file_from_fd(fd);
+    if (!f) return -EBADF;
+    if (unix_is_socket_file(f)) return 0;
     if (!get_socket_from_fd(fd, NULL)) return -ENOTSOCK;
     return 0;
 }
 
 int64_t sys_getsockname(int fd, void *addr, uint32_t *addrlen) {
+    vfs_file_t *f = get_file_from_fd(fd);
+    if (!f) return -EBADF;
+    if (unix_is_socket_file(f)) {
+        if (!addr || !addrlen) return -EINVAL;
+        uint32_t u_len = 0;
+        if (copy_from_user(&u_len, addrlen, sizeof(uint32_t)) != 0) return -EFAULT;
+        uint64_t k_len = u_len;
+        int64_t rc = unix_socket_getsockname(f, addr, &k_len);
+        if (rc < 0) return rc;
+        uint32_t out_len = (uint32_t)k_len;
+        return copy_to_user(addrlen, &out_len, sizeof(uint32_t)) == 0 ? 0 : -EFAULT;
+    }
+
     socket_t *sock = get_socket_from_fd(fd, NULL);
     if (!sock) return -ENOTSOCK;
     if (!addr || !addrlen) return -EINVAL;
@@ -520,6 +724,19 @@ int64_t sys_getsockname(int fd, void *addr, uint32_t *addrlen) {
 }
 
 int64_t sys_getpeername(int fd, void *addr, uint32_t *addrlen) {
+    vfs_file_t *f = get_file_from_fd(fd);
+    if (!f) return -EBADF;
+    if (unix_is_socket_file(f)) {
+        if (!addr || !addrlen) return -EINVAL;
+        uint32_t u_len = 0;
+        if (copy_from_user(&u_len, addrlen, sizeof(uint32_t)) != 0) return -EFAULT;
+        uint64_t k_len = u_len;
+        int64_t rc = unix_socket_getpeername(f, addr, &k_len);
+        if (rc < 0) return rc;
+        uint32_t out_len = (uint32_t)k_len;
+        return copy_to_user(addrlen, &out_len, sizeof(uint32_t)) == 0 ? 0 : -EFAULT;
+    }
+
     socket_t *sock = get_socket_from_fd(fd, NULL);
     if (!sock) return -ENOTSOCK;
     if (!sock->connected) return -ENOTCONN;

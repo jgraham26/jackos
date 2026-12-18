@@ -865,3 +865,58 @@ static const vfs_ops_t s_bdev_node_ops = {
     .create  = NULL,
     .mkdir   = NULL,
 };
+
+int vfs_link(const char *oldpath, const char *newpath) {
+    if (!oldpath || !newpath || oldpath[0] == '\0' || newpath[0] == '\0') {
+        return -EINVAL;
+    }
+
+    vfs_node_t *target = vfs_resolve_path_nofollow(oldpath);
+    if (!target) {
+        return -ENOENT;
+    }
+    if (target->flags & VFS_DIRECTORY) {
+        if (target->priv) kfree(target->priv);
+        kfree(target);
+        return -EPERM; /* POSIX: hardlinks to directories are not allowed */
+    }
+
+    vfs_node_t *new_parent = NULL;
+    char new_name[256];
+    int err = vfs_resolve_parent_and_name(newpath, &new_parent, new_name, sizeof(new_name));
+    if (err != 0) {
+        if (target->priv) kfree(target->priv);
+        kfree(target);
+        return err;
+    }
+
+    if (strcmp(new_name, ".") == 0 || strcmp(new_name, "..") == 0) {
+        if (target->priv) kfree(target->priv);
+        kfree(target);
+        return -EEXIST;
+    }
+
+    if (!new_parent->ops || !new_parent->ops->link) {
+        if (target->priv) kfree(target->priv);
+        kfree(target);
+        return -ENOSYS;
+    }
+
+    /* Fail with -EEXIST if newpath already exists */
+    vfs_node_t *existing = (new_parent->ops->lookup)
+                         ? new_parent->ops->lookup(new_parent, new_name)
+                         : NULL;
+    if (existing) {
+        if (existing->priv) kfree(existing->priv);
+        kfree(existing);
+        if (target->priv) kfree(target->priv);
+        kfree(target);
+        return -EEXIST;
+    }
+
+    err = new_parent->ops->link(new_parent, new_name, target);
+
+    if (target->priv) kfree(target->priv);
+    kfree(target);
+    return err;
+}

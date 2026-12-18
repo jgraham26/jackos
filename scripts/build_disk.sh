@@ -15,7 +15,7 @@ DOOM_WAD="${DOOM_WAD:-/home/jack/Downloads/DOOM1.WAD}"
 mkdir -p "${BUILD_DIR}"
 
 echo "--> Creating 64 MiB partitioned disk image..."
-dd if=/dev/zero of="${IMAGE}" bs=1M count=64 status=none
+dd if=/dev/zero of="${IMAGE}" bs=1M count=256 status=none
 
 # Partition 1: 20 MiB FAT32 boot (sectors 2048..43007)
 # Partition 2: ext2 rootfs      (sectors 43008..end)
@@ -51,7 +51,7 @@ printf "/lib\n/usr/lib\n" > "${STAGE_ROOT}/etc/ld-musl-x86_64.path"
 
 # Partition 2 starts at 21 MiB (43 MiB remaining)
 EXT2_IMG="${BUILD_DIR}/rootfs.ext2"
-dd if=/dev/zero of="${EXT2_IMG}" bs=1M count=43 status=none
+dd if=/dev/zero of="${EXT2_IMG}" bs=1M count=235 status=none
 mkfs.ext2 -q -F -L "ROOTFS" -d "${STAGE_ROOT}" "${EXT2_IMG}"
 dd if="${EXT2_IMG}" of="${IMAGE}" bs=1M seek=21 conv=notrunc status=none
 rm -f "${EXT2_IMG}"

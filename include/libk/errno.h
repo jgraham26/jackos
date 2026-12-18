@@ -14,6 +14,7 @@
 #define ENOTBLK 15
 #define EBUSY 16
 #define EEXIST 17
+#define EXDEV 18
 #define ENODEV 19
 #define ENOTDIR 20
 #define EISDIR 21
@@ -32,7 +33,9 @@
 #define EDESTADDRREQ 89
 #define EMSGSIZE 90
 #define EPROTONOSUPPORT 93
+#define EOPNOTSUPP 95
 #define EAFNOSUPPORT 97
+#define EADDRINUSE 98
 #define ENETUNREACH 101
 #define ECONNRESET 104
 #define ENOBUFS 105

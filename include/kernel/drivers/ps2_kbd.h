@@ -17,5 +17,7 @@ void kbd_irq_handler(void);
 int kbd_getchar_nonblock(void);
 char kbd_getchar(void);
 bool kbd_has_data(void);
+void kbd_set_raw_mode(bool enabled);
+int kbd_get_raw_nonblock(void);
 
 extern int32_t g_console_fg_pgid;

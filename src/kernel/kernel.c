@@ -9,6 +9,7 @@
 #include "cpu/percpu.h"
 #include "cpu/tsc.h"
 #include "drivers/net/e1000.h"
+#include "drivers/ps2_mouse.h"
 #include "drivers/serial.h"
 #include "drivers/terminal.h"
 #include "drivers/ahci.h"
@@ -155,6 +156,7 @@ void __attribute__((noreturn)) kmain(uintptr_t mb2_phys_addr) {
     vfs_init();
     bdev_init();
     devfs_init();
+    ps2_mouse_init();
 
     // networking
     e1000_init();

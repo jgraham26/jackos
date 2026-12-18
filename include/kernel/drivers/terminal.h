@@ -30,3 +30,5 @@ uint16_t terminal_get_rows();
 uint16_t terminal_get_cols();
 void terminal_write(const char *buf, size_t len);
 void terminal_tick();
+void terminal_set_graphics_mode(bool enabled);
+bool terminal_get_graphics_mode(void);

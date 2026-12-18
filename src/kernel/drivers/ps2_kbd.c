@@ -7,6 +7,7 @@
 #include "cpu/apic.h"
 #include "cpu/signal.h"
 #include "drivers/serial.h"
+#include <stdint.h>
 #include <stdio.h>
 
 #define KBD_DATA_PORT   0x60
@@ -15,12 +16,14 @@
 #define KBD_STATUS_OUTPUT_FULL 0x01
 
 static kbd_ring_buffer_t s_kbd_buf = {0};
+static kbd_ring_buffer_t s_raw_buf = {0};
 static spinlock_t s_kbd_lock = SPINLOCK_INIT;
 
 static bool s_shift = false;
 static bool s_capslock = false;
 static bool s_extended = false;
 static bool s_ctrl = false; /* Tracks Ctrl state */
+static bool s_raw_mode = false;
 
 int32_t g_console_fg_pgid = 0;
 extern process_t *g_process_list_head;
@@ -135,12 +138,22 @@ void kbd_init(void) {
 
 void kbd_irq_handler(void) {
     uint8_t status = inb(KBD_STATUS_PORT);
-    if (!(status & KBD_STATUS_OUTPUT_FULL)) {
-        return;
-    }
+    if (!(status & KBD_STATUS_OUTPUT_FULL)) return;
+    if (status & 0x20) return; // belongs to aux / mouse, do not read and consume bytes
 
     uint8_t scancode = inb(KBD_DATA_PORT);
     kbddev_push_scancode(scancode);
+
+    if (s_raw_mode) {
+        uint64_t flags = spinlock_irqsave(&s_kbd_lock);
+        size_t next = (s_raw_buf.head + 1) % KBD_BUFFER_SIZE;
+        if (next != s_raw_buf.tail) {
+            s_raw_buf.buffer[s_raw_buf.head] = (char)scancode;
+            s_raw_buf.head = next;
+        }
+        spinlock_irqrestore(&s_kbd_lock, flags);
+        return;
+    }
 
     if (scancode == 0xE0) {
         s_extended = true;
@@ -255,7 +268,31 @@ void kbd_irq_handler(void) {
 
 bool kbd_has_data(void) {
     uint64_t flags = spinlock_irqsave(&s_kbd_lock);
-    bool has_data = (s_kbd_buf.head != s_kbd_buf.tail);
+    bool has_data = s_raw_mode ? (s_raw_buf.head != s_raw_buf.tail) : (s_kbd_buf.head != s_kbd_buf.tail);
     spinlock_irqrestore(&s_kbd_lock, flags);
     return has_data;
+}
+
+void kbd_set_raw_mode(bool enabled) {
+    uint64_t flags = spinlock_irqsave(&s_kbd_lock);
+    s_raw_mode = enabled;
+
+    s_raw_buf.head = 0;
+    s_raw_buf.tail = 0;
+    s_kbd_buf.head = 0;
+    s_kbd_buf.tail = 0;
+    spinlock_irqrestore(&s_kbd_lock, flags);
+}
+
+int kbd_get_raw_nonblock(void) {
+    uint64_t flags = spinlock_irqsave(&s_kbd_lock);
+    if (s_raw_buf.head == s_raw_buf.tail) {
+        spinlock_irqrestore(&s_kbd_lock, flags);
+        return -1;
+    }
+
+    uint8_t sc = (uint8_t)s_raw_buf.buffer[s_raw_buf.tail];
+    s_raw_buf.tail = (s_raw_buf.tail + 1) % KBD_BUFFER_SIZE;
+    spinlock_irqrestore(&s_kbd_lock, flags);
+    return (int)sc;
 }

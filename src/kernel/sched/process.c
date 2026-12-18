@@ -225,6 +225,8 @@ void spawn_isolated_user_process(const uint8_t *code, size_t code_size) {
     uintptr_t stack_phys = pmm_alloc_frame();
     vmm_map_page(proc->pagemap, USER_STACK_VIRT_TOP - PAGE_SIZE, stack_phys, PTE_PRESENT | PTE_WRITABLE | PTE_USER);
 
+    vma_add(proc, USER_STACK_VIRT_TOP - USER_STACK_MAX_SIZE, USER_STACK_VIRT_TOP, VMA_READ | VMA_WRITE | VMA_ANON);
+
     thread_create_user((void (*)())USER_CODE_VIRT_ADDR, proc->pagemap, proc, USER_STACK_VIRT_TOP - 16);
 }
 
@@ -854,6 +856,9 @@ int64_t sys_execve(const char *path, char *const argv[], char *const envp[], sys
 
     vma_free_list(proc->vma_list);
     proc->vma_list = NULL;
+
+    // register 8 MiB demand paged user stack vma
+    vma_add(proc, USER_STACK_VIRT_TOP - USER_STACK_MAX_SIZE, USER_STACK_VIRT_TOP, VMA_READ | VMA_WRITE | VMA_ANON);
 
     proc->heap_start = heap_start;
     proc->heap_end   = heap_start;

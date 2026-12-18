@@ -7,7 +7,9 @@
 #include "cpu/apic.h"
 #include "cpu/idt.h"
 #include "cpu/signal.h"
+#include "drivers/ps2_mouse.h"
 #include "kernel.h"
+#include "mem/kheap.h"
 #include "mem/pmm.h"
 #include "mem/vmm.h"
 #include "sched/process.h"
@@ -28,6 +30,7 @@
 #include "stdbool.h"
 #include "net/socket.h"
 #include "net/tcp.h"
+#include "net/unix_sock.h"
 
 #define IA32_EFER       0xC0000080
 #define IA32_STAR       0xC0000081
@@ -43,7 +46,7 @@
 #define PAGE_ALIGN_UP(addr)   (((addr) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1))
 #define PAGE_ALIGN_DOWN(addr) ((addr) & ~(PAGE_SIZE - 1))
 
-#define SYSCALL_MAX 300
+#define SYSCALL_MAX 320
 
 extern void syscall_entry();
 extern volatile uint64_t g_ticks;
@@ -231,6 +234,8 @@ int64_t sys_open(const char* path, int flags, int mode) {
 
     process_t* proc = g_current_thread->process;
 
+    klog_printf("[OPEN_TRY] pid=%llu path='%s' flags=%#x\n", proc->pid, kpath, flags);
+
 
     /* Construct full canonical path */
     char full_path[VFS_MAX_PATH];
@@ -294,6 +299,11 @@ int64_t sys_open(const char* path, int flags, int mode) {
 
     if (!f) return -ENOENT;
 
+    if (strstr(full_path, "fb0")) {
+        klog_printf("[OPEN] pid=%llu path='%s' flags=%#x -> f=%p\n",
+                proc->pid, full_path, flags, f);
+    }
+
     proc->fd_table[fd] = f;
     return (int64_t)fd;
 }
@@ -324,6 +334,9 @@ static void vfs_node_to_linux_stat(vfs_node_t *node, struct linux_stat *st) {
     st->st_blksize = 4096;
     st->st_blocks  = ((int64_t)node->size + 511) / 512;
 
+
+#define MKDEV(ma, mi) ((((uint64_t)(ma) & 0xfff) << 8) | ((uint64_t)(mi) & 0xff))
+
     uint32_t mode = 0755; /* Default rwxr-xr-x */
     if (node->flags & VFS_DIRECTORY) {
         mode |= S_IFDIR;
@@ -332,7 +345,17 @@ static void vfs_node_to_linux_stat(vfs_node_t *node, struct linux_stat *st) {
         mode = S_IFLNK | 0777;
     } else if (node->flags & VFS_CHARDEVICE) {
         mode |= S_IFCHR;
-        st->st_rdev = node->inode;
+        if (strcmp(node->name, "tty0") == 0) {
+            st->st_rdev = MKDEV(4, 0);
+        } else if (strncmp(node->name, "tty", 3) == 0 && node->name[3] >= '1' && node->name[3] <= '7' && node->name[4] == '\0') {
+            st->st_rdev = MKDEV(4, (unsigned)(node->name[3] - '0'));
+        } else if (strcmp(node->name, "console") == 0) {
+            st->st_rdev = MKDEV(5, 1);
+        } else if (strcmp(node->name, "tty") == 0) {
+            st->st_rdev = MKDEV(5, 0);
+        } else {
+            st->st_rdev = node->inode;
+        }
     } else if (node->flags & VFS_BLOCKDEVICE) {
         mode |= S_IFBLK;
         st->st_rdev = node->inode;
@@ -994,8 +1017,6 @@ int64_t sys_mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t
 
     vfs_file_t *file = NULL;
     if (!(flags & MAP_ANONYMOUS)) {
-        klog_printf("[MMAP] fd=%d len=%zu off=%lld\n", fd, length, offset);
-        bochs_breakpoint();
         if (fd < 0 || fd >= MAX_FDS) {
             return -EBADF;
         }
@@ -1006,7 +1027,9 @@ int64_t sys_mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t
         if (!file || !file->node) {
             return -EBADF;
         }
-        if (!file->node->ops || !file->node->ops->mmap) {
+        bool has_custom_mmap = file->node->ops && file->node->ops->mmap;
+        bool is_regular_file = (file->node->flags & VFS_FILE) != 0;
+        if (!has_custom_mmap && !is_regular_file) {
             return -ENODEV;
         }
     }
@@ -1014,12 +1037,14 @@ int64_t sys_mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t
     uintptr_t map_addr = 0;
 
     if (flags & MAP_FIXED) {
-        if (!addr || ((uintptr_t)addr & (PAGE_SIZE - 1)) ||
-            (uintptr_t)addr >= 0x0000800000000000ULL ||
-            (uintptr_t)addr + aligned_len > 0x0000800000000000ULL) {
+        uintptr_t fixed = (uintptr_t)addr;
+        if (!addr || (fixed & (PAGE_SIZE - 1)) ||
+            fixed >= 0x0000800000000000ULL ||
+            fixed + aligned_len < fixed ||
+            fixed + aligned_len > 0x0000800000000000ULL) {
             return -EINVAL;
         }
-        map_addr = (uintptr_t)addr;
+        map_addr = fixed;
 
         /* Unmap any existing pages in the fixed range before mapping */
         for (size_t off = 0; off < aligned_len; off += PAGE_SIZE) {
@@ -1034,6 +1059,7 @@ int64_t sys_mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t
             }
             vmm_invlpg(vaddr);
         }
+        vma_remove(proc, map_addr, map_addr + aligned_len);
     } else {
         if (proc->mmap_next == 0) {
             proc->mmap_next = MMAP_BASE_ADDR;
@@ -1044,6 +1070,7 @@ int64_t sys_mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t
         uintptr_t hint = (uintptr_t)addr;
         if (hint >= MMAP_BASE_ADDR &&
             (hint & (PAGE_SIZE - 1)) == 0 &&
+            hint + aligned_len > hint &&
             hint + aligned_len <= 0x0000800000000000ULL) {
             use_hint = true;
             for (size_t off = 0; off < aligned_len; off += PAGE_SIZE) {
@@ -1074,29 +1101,30 @@ int64_t sys_mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t
     if (prot & PROT_EXEC)  vma_flags |= VMA_EXEC;
     if (flags & MAP_SHARED) vma_flags |= VMA_SHARED;
 
-
-    /* Device / file-backed mmap (e.g. /dev/fb0) */
     if (!(flags & MAP_ANONYMOUS)) {
+        /* 1. Device / special-node mmap (e.g. /dev/fb0) */
         if (file->node->ops && file->node->ops->mmap) {
-            int rc = file->node->ops->mmap(file->node, proc->pagemap, map_addr, aligned_len, pte_flags, (uint64_t)offset);
-                                           
+            int rc = file->node->ops->mmap(file->node, proc->pagemap, map_addr,
+                                           aligned_len, pte_flags, (uint64_t)offset);
             if (rc < 0) {
                 return rc;
             }
+            return (int64_t)map_addr;
         }
-        return (int64_t)map_addr;
 
+        /* 2. Regular file-backed mmap (demand-paged via page fault handler) */
         if (file->node->flags & VFS_FILE) {
-            vma_add_file(proc, map_addr, map_addr + aligned_len, vma_flags, file->node, (uint64_t)offset);
+            vma_add_file(proc, map_addr, map_addr + aligned_len, vma_flags,
+                         file->node, (uint64_t)offset);
             return (int64_t)map_addr;
         }
 
         return -ENODEV;
     }
 
+    /* 3. Anonymous memory mapping */
     vma_flags |= VMA_ANON;
     vma_add(proc, map_addr, map_addr + aligned_len, vma_flags);
-
     return (int64_t)map_addr;
 }
 
@@ -1105,19 +1133,29 @@ int64_t sys_munmap(void *addr, size_t length) {
         return -ESRCH;
     }
 
-    if (!addr || ((uintptr_t)addr & (PAGE_SIZE - 1)) || length == 0) {
+    uintptr_t start = (uintptr_t)addr;
+    if (!addr || (start & (PAGE_SIZE - 1)) || length == 0) {
+        return -EINVAL;
+    }
+
+    size_t aligned_len = PAGE_ALIGN_UP(length);
+    if (aligned_len == 0 || start + aligned_len < start ||
+        start + aligned_len > 0x0000800000000000ULL) {
         return -EINVAL;
     }
 
     process_t *proc = g_current_thread->process;
-    size_t aligned_len = PAGE_ALIGN_UP(length);
-    uintptr_t start = (uintptr_t)addr;
+    uintptr_t highest_ram = pmm_get_highest_addr();
 
     for (size_t off = 0; off < aligned_len; off += PAGE_SIZE) {
         uintptr_t vaddr = start + off;
         pt_entry_t *entry = vmm_get_pte(proc->pagemap, vaddr);
         if (entry && (*entry & PTE_PRESENT)) {
-            pmm_free_frame(*entry & PTE_FRAME_ADDR_MASK);
+            uintptr_t phys = *entry & PTE_FRAME_ADDR_MASK;
+            /* Only return normal RAM frames to PMM (skip MMIO like /dev/fb0) */
+            if (phys < highest_ram) {
+                pmm_free_frame(phys);
+            }
             vmm_unmap_page(proc->pagemap, vaddr);
             vmm_invlpg(vaddr);
         }
@@ -1164,6 +1202,11 @@ int64_t sys_geteuid(void) {
 int64_t sys_getgid(void) {
     if (!g_current_thread || !g_current_thread->process) return -ESRCH;
     return 0; /* root group */
+}
+
+int64_t sys_setgid(uint32_t gid) {
+    (void)gid;
+    return 0; /* Running single-user as root */
 }
 
 int64_t sys_getegid(void) {
@@ -1479,6 +1522,16 @@ bool socket_has_rx_data(vfs_file_t *f) {
     return ready;
 }
 
+static bool is_tty_node(const vfs_node_t *node) {
+    if (!node) return false;
+    if (strcmp(node->name, "console") == 0) return true;
+    if (strncmp(node->name, "tty", 3) == 0) {
+        char c = node->name[3];
+        return (c == '\0' || (c >= '0' && c <= '9'));
+    }
+    return false;
+}
+
 int64_t sys_poll(struct linux_pollfd *fds, uint64_t nfds, int timeout_ms) {
     if (!g_current_thread || !g_current_thread->process) return -ESRCH;
     if (nfds > 0 && (!fds || !validate_user_buffer(fds, nfds * sizeof(struct linux_pollfd)))) {
@@ -1502,24 +1555,38 @@ int64_t sys_poll(struct linux_pollfd *fds, uint64_t nfds, int timeout_ms) {
             }
 
             vfs_file_t* f = proc->fd_table[fd];
-            bool is_console = (f && f->node && (strcmp(f->node->name, "console") == 0 || strcmp(f->node->name, "tty") == 0));
+            bool is_console = (f && is_tty_node(f->node));
             /* Check keyboard buffer for console stdin */
-            if (fds[i].events & POLLIN) {
-                if (is_console) {
-                    if (kbd_has_data()) {
-                        fds[i].revents |= POLLIN;
-                    }
-                } else if (socket_is_socket_file(f)) {
-                    if (socket_has_rx_data(f)) {
-                        fds[i].revents |= POLLIN;
-                    }
-                } else {
+        if (fds[i].events & POLLIN) {
+            if (is_console) {
+                if (kbd_has_data()) {
                     fds[i].revents |= POLLIN;
                 }
+            } else if (mouse_is_mouse_file(f)) {
+                if (mouse_has_data()) {
+                    fds[i].revents |= POLLIN;
+                }
+            } else if (unix_is_socket_file(f)) {
+                if (unix_socket_has_rx_data(f)) {
+                    fds[i].revents |= POLLIN;
+                }
+            } else if (socket_is_socket_file(f)) {
+                if (socket_has_rx_data(f)) {
+                    fds[i].revents |= POLLIN;
+                }
+            } else {
+                fds[i].revents |= POLLIN;
             }
-            if (fds[i].events & POLLOUT) {
+        }
+        if (fds[i].events & POLLOUT) {
+            if (unix_is_socket_file(f)) {
+                if (unix_socket_can_write(f)) {
+                    fds[i].revents |= POLLOUT;
+                }
+            } else {
                 fds[i].revents |= POLLOUT;
             }
+        }
 
             if (fds[i].revents) {
                 ready++;
@@ -2270,6 +2337,354 @@ int64_t sys_setitimer(int which, const void *new_value_user, void *old_value_use
     return -EINVAL;
 }
 
+void epoll_vfs_close(vfs_node_t* node) {
+    if (node && node->priv) {
+        kfree(node->priv);
+        node->priv = NULL;
+    }
+}
+
+static vfs_ops_t g_epoll_vfs_ops = {
+    .close = epoll_vfs_close,
+};
+
+static bool is_epoll_file(vfs_file_t *f) {
+    return f && f->node && f->node->ops && f->node->ops == &g_epoll_vfs_ops;
+}
+
+static uint32_t epoll_check_fd_ready(vfs_file_t *f, uint32_t want) {
+    if (!f || !f->node) return EPOLLERR;
+
+    uint32_t revents = 0;
+    bool is_console = is_tty_node(f->node);
+
+    if (want & EPOLLIN) {
+        if (is_console) {
+            if (kbd_has_data()) revents |= EPOLLIN;
+        } else if (mouse_is_mouse_file(f)) {
+            if (mouse_has_data()) revents |= EPOLLIN;
+        } else if (unix_is_socket_file(f)) {
+            if (unix_socket_has_rx_data(f)) revents |= EPOLLIN;
+        } else if (socket_is_socket_file(f)) {
+            if (socket_has_rx_data(f)) revents |= EPOLLIN;
+        } else {
+            revents |= EPOLLIN;
+        }
+    }
+
+    if (want & EPOLLOUT) {
+        if (unix_is_socket_file(f)) {
+            if (unix_socket_can_write(f)) revents |= EPOLLOUT;
+        } else {
+            revents |= EPOLLOUT;
+        }
+    }
+
+    return revents;
+}
+
+int64_t sys_epoll_create1(int flags) {
+    if (!g_current_thread || !g_current_thread->process) return -ESRCH;
+    if (flags & ~EPOLL_CLOEXEC) return -EINVAL;
+
+    process_t *proc = g_current_thread->process;
+
+    int fd = -1;
+    for (int i = 0; i < MAX_FDS; i++) {
+        if (!proc->fd_table[i]) {
+            fd = i;
+            break;
+        }
+    }
+    if (fd < 0) return -EMFILE;
+
+    epoll_instance_t *inst = kmalloc(sizeof(epoll_instance_t));
+    vfs_node_t *node = kmalloc(sizeof(vfs_node_t));
+    vfs_file_t *file = kmalloc(sizeof(vfs_file_t));
+    if (!inst || !node || !file) {
+        if (inst) kfree(inst);
+        if (node) kfree(node);
+        if (file) kfree(file);
+        return -ENOMEM;
+    }
+    memset(inst, 0, sizeof(*inst));
+    memset(node, 0, sizeof(*node));
+    memset(file, 0, sizeof(*file));
+
+    strcpy(node->name, "epoll");
+    node->flags = VFS_CHARDEVICE;
+    node->ops = &g_epoll_vfs_ops;
+    node->priv = inst;
+
+    file->node = node;
+    file->flags = O_RDWR;
+    file->offset = 0;
+    file->refcount = 1;
+
+    proc->fd_table[fd] = file;
+    proc->fd_flags[fd] = (flags & EPOLL_CLOEXEC) ? FD_CLOEXEC : 0;
+
+    return fd;
+}
+
+int64_t sys_epoll_create(int size) {
+    if (size <= 0) return -EINVAL;
+    return sys_epoll_create1(0);
+}
+
+int64_t sys_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
+    if (!g_current_thread || !g_current_thread->process) return -ESRCH;
+    process_t *proc = g_current_thread->process;
+
+    if (epfd < 0 || epfd >= MAX_FDS || !is_epoll_file(proc->fd_table[epfd])) {
+        return -EINVAL;
+    }
+    if (fd < 0 || fd >= MAX_FDS || !proc->fd_table[fd]) {
+        return -EBADF;
+    }
+    if (fd == epfd) {
+        return -EINVAL;
+    }
+
+    epoll_instance_t *inst = (epoll_instance_t *)proc->fd_table[epfd]->node->priv;
+    if (!inst) return -EINVAL;
+
+    struct epoll_event kev;
+    if (op == EPOLL_CTL_ADD || op == EPOLL_CTL_MOD) {
+        if (!event || copy_from_user(&kev, event, sizeof(kev)) != 0) {
+            return -EFAULT;
+        }
+    }
+
+    int existing = -1;
+    int free_slot = -1;
+    for (int i = 0; i < MAX_EPOLL_ITEMS; i++) {
+        if (inst->items[i].in_use && inst->items[i].fd == fd) {
+            existing = i;
+            break;
+        }
+        if (!inst->items[i].in_use && free_slot < 0) {
+            free_slot = i;
+        }
+    }
+
+    switch (op) {
+        case EPOLL_CTL_ADD:
+            if (existing >= 0) return -EEXIST;
+            if (free_slot < 0) return -ENOSPC;
+            inst->items[free_slot].in_use = 1;
+            inst->items[free_slot].fd = fd;
+            inst->items[free_slot].ev = kev;
+            return 0;
+
+        case EPOLL_CTL_MOD:
+            if (existing < 0) return -ENOENT;
+            inst->items[existing].ev = kev;
+            return 0;
+
+        case EPOLL_CTL_DEL:
+            if (existing < 0) return -ENOENT;
+            inst->items[existing].in_use = 0;
+            inst->items[existing].fd = -1;
+            return 0;
+
+        default:
+            return -EINVAL;
+    }
+}
+
+int64_t sys_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout_ms) {
+    if (!g_current_thread || !g_current_thread->process) return -ESRCH;
+    if (maxevents <= 0 || !events) return -EINVAL;
+    if (!validate_user_buffer(events, (size_t)maxevents * sizeof(struct epoll_event))) {
+        return -EFAULT;
+    }
+
+    process_t *proc = g_current_thread->process;
+    if (epfd < 0 || epfd >= MAX_FDS || !is_epoll_file(proc->fd_table[epfd])) {
+        return -EINVAL;
+    }
+
+    epoll_instance_t *inst = (epoll_instance_t *)proc->fd_table[epfd]->node->priv;
+    if (!inst) return -EINVAL;
+
+    uint64_t start_tick = g_ticks;
+
+    while (1) {
+        int ready = 0;
+        for (int i = 0; i < MAX_EPOLL_ITEMS && ready < maxevents; i++) {
+            if (!inst->items[i].in_use) continue;
+
+            int target_fd = inst->items[i].fd;
+            if (target_fd < 0 || target_fd >= MAX_FDS || !proc->fd_table[target_fd]) {
+                inst->items[i].in_use = 0;
+                continue;
+            }
+
+            uint32_t revents = epoll_check_fd_ready(proc->fd_table[target_fd],
+                                                    inst->items[i].ev.events);
+            if (revents != 0) {
+                events[ready].events = revents;
+                events[ready].data   = inst->items[i].ev.data;
+                ready++;
+            }
+        }
+
+        if (ready > 0 || timeout_ms == 0) {
+            return ready;
+        }
+
+        if (timeout_ms > 0 && (g_ticks - start_tick) >= (uint64_t)timeout_ms) {
+            return 0;
+        }
+
+        if (proc->sig_pending & ~proc->sig_blocked) {
+            return -EINTR;
+        }
+
+        sti();
+        sched_yield();
+    }
+}
+
+int64_t sys_epoll_pwait(int epfd, struct epoll_event *events, int maxevents,
+                        int timeout_ms, const uint64_t *sigmask, size_t sigsetsize) {
+    (void)sigmask;
+    (void)sigsetsize;
+    return sys_epoll_wait(epfd, events, maxevents, timeout_ms);
+}
+
+int64_t sys_link(const char *oldpath, const char *newpath) {
+    if (!g_current_thread || !g_current_thread->process) {
+        return -ESRCH;
+    }
+
+    char kold[VFS_MAX_PATH];
+    char knew[VFS_MAX_PATH];
+
+    int err = copy_user_string(oldpath, kold, sizeof(kold));
+    if (err != 0) return err;
+
+    err = copy_user_string(newpath, knew, sizeof(knew));
+    if (err != 0) return err;
+
+    return vfs_link(kold, knew);
+}
+
+int64_t sys_fchmod(int fd, uint32_t mode) {
+    (void)mode;
+    if (!g_current_thread || !g_current_thread->process) {
+        return -ESRCH;
+    }
+    process_t *proc = g_current_thread->process;
+    if (fd < 0 || fd >= MAX_FDS || !proc->fd_table[fd]) {
+        return -EBADF;
+    }
+    return 0;
+}
+
+#define RLIMIT_NOFILE 7
+struct linux_rlimit {
+    uint64_t rlim_cur;
+    uint64_t rlim_max;
+};
+
+int64_t sys_umask(uint32_t mask) {
+    (void)mask;
+    return 0022; /* Default stub umask */
+}
+
+int64_t sys_getrlimit(int resource, struct linux_rlimit *rlim) {
+    if (!rlim || !validate_user_buffer(rlim, sizeof(struct linux_rlimit))) {
+        return -EFAULT;
+    }
+    if (resource == RLIMIT_NOFILE) {
+        rlim->rlim_cur = MAX_FDS;
+        rlim->rlim_max = MAX_FDS;
+    } else {
+        /* Safe generous default for stack/data/etc. */
+        rlim->rlim_cur = ~0ULL;
+        rlim->rlim_max = ~0ULL;
+    }
+    return 0;
+}
+
+int64_t sys_prlimit64(int pid, int resource,
+                      const struct linux_rlimit *new_limit,
+                      struct linux_rlimit *old_limit) {
+    (void)pid;
+    (void)new_limit;
+    if (old_limit) {
+        return sys_getrlimit(resource, old_limit);
+    }
+    return 0;
+}
+
+int64_t sys_getsockopt(int sockfd, int level, int optname, void *optval, uint32_t *optlen) {
+    (void)level; (void)optname;
+    if (!g_current_thread || !g_current_thread->process) return -ESRCH;
+    process_t *proc = g_current_thread->process;
+    if (sockfd < 0 || sockfd >= MAX_FDS || !proc->fd_table[sockfd]) {
+        return -EBADF;
+    }
+    if (optval && optlen) {
+        uint32_t len = 0;
+        if (copy_from_user(&len, optlen, sizeof(len)) == 0 && len >= sizeof(int)) {
+            int zero = 0;
+            copy_to_user(optval, &zero, sizeof(zero));
+            len = sizeof(int);
+            copy_to_user(optlen, &len, sizeof(len));
+        }
+    }
+    return 0;
+}
+
+int64_t sys_setuid(uint32_t uid) {
+    (void)uid;
+    return 0; /* Running single-user as root */
+}
+
+int64_t sys_setsid() {
+    if (!g_current_thread || !g_current_thread->process) return -ESRCH;
+
+    return g_current_thread->process->pid;
+}
+
+int64_t sys_setpriority(int which, int who, int prio) {
+    (void)which;
+    (void)who;
+    (void)prio;
+    return 0; /* Safe no-op stub */
+}
+
+int64_t sys_rt_sigsuspend(const uint64_t *mask, size_t sigsetsize) {
+    if (!g_current_thread || !g_current_thread->process) {
+        return -ESRCH;
+    }
+    if (!mask || sigsetsize != sizeof(uint64_t) ||
+        !validate_user_buffer((void *)mask, sizeof(uint64_t))) {
+        return -EFAULT;
+    }
+
+    process_t *proc = g_current_thread->process;
+
+    /* Save old internal 1-indexed mask and apply temporary mask */
+    uint32_t old_mask = proc->sig_blocked;
+    uint32_t new_mask = (uint32_t)((*mask) << 1);
+    new_mask &= ~((1U << SIGKILL) | (1U << SIGSTOP));
+    proc->sig_blocked = new_mask;
+
+    /* Sleep until an unmasked signal arrives */
+    while ((proc->sig_pending & ~proc->sig_blocked) == 0) {
+        sti();
+        sched_yield();
+    }
+
+    /* Restore original mask before returning -EINTR */
+    proc->sig_blocked = old_mask;
+    return -EINTR;
+}
+
 
 // define syscall wrappers
 
@@ -2301,6 +2716,12 @@ DEFINE_SYSCALL3(sys_getsockname, int, void*, uint32_t*)
 DEFINE_SYSCALL3(sys_getpeername, int, void*, uint32_t*)
 DEFINE_SYSCALL3(sys_sendmsg, int, const void *, int)
 DEFINE_SYSCALL3(sys_recvmsg, int, void *, int)
+DEFINE_SYSCALL2(sys_listen,     int, int)
+DEFINE_SYSCALL3(sys_accept,     int, void *, uint32_t *)
+DEFINE_SYSCALL4(sys_accept4,    int, void *, uint32_t *, int)
+DEFINE_SYSCALL2(sys_shutdown,   int, int)
+DEFINE_SYSCALL4(sys_socketpair, int, int, int, int *)
+DEFINE_SYSCALL5(sys_getsockopt, int, int, int, void *, uint32_t *)
 
 
 /* Filesystem & Metadata */
@@ -2328,6 +2749,13 @@ DEFINE_SYSCALL2(sys_access,        const char *, int)
 DEFINE_SYSCALL4(sys_faccessat,     int, const char *, int, int)
 DEFINE_SYSCALL5(sys_mount, const char *, const char *, const char *, uint64_t, const void *)
 DEFINE_SYSCALL2(sys_umount2, const char *, int)
+DEFINE_SYSCALL1(sys_epoll_create,  int)
+DEFINE_SYSCALL1(sys_epoll_create1, int)
+DEFINE_SYSCALL4(sys_epoll_ctl,     int, int, int, struct epoll_event *)
+DEFINE_SYSCALL4(sys_epoll_wait,    int, struct epoll_event *, int, int)
+DEFINE_SYSCALL6(sys_epoll_pwait,   int, struct epoll_event *, int, int, const uint64_t *, size_t)
+DEFINE_SYSCALL2(sys_link,   const char *, const char *)
+DEFINE_SYSCALL2(sys_fchmod, int, uint32_t)
 
 /* Memory Management */
 DEFINE_SYSCALL6(sys_mmap,          void *, size_t, int, int, int, int64_t)
@@ -2352,6 +2780,8 @@ DEFINE_SYSCALL0(sys_getgid)
 DEFINE_SYSCALL0(sys_getegid)
 DEFINE_SYSCALL2(sys_setpgid,       int64_t, int64_t)
 DEFINE_SYSCALL1(sys_getpgid,       int64_t)
+DEFINE_SYSCALL1(sys_setuid, uint32_t)
+DEFINE_SYSCALL1(sys_setgid, uint32_t)
 DEFINE_SYSCALL2(sys_arch_prctl,    int, uintptr_t)
 DEFINE_SYSCALL1(sys_set_tid_address, int *)
 DEFINE_SYSCALL2(sys_nanosleep,     const struct linux_timeval *, struct linux_timeval *)
@@ -2365,6 +2795,12 @@ DEFINE_SYSCALL2(sys_getrusage, int, void*)
 DEFINE_SYSCALL2(sys_getitimer, int, void*)
 DEFINE_SYSCALL3(sys_setitimer, int, const void*, void*)
 DEFINE_SYSCALL0(sys_sched_yield)
+DEFINE_SYSCALL1(sys_umask,     uint32_t)
+DEFINE_SYSCALL2(sys_getrlimit, int, struct linux_rlimit *)
+DEFINE_SYSCALL4(sys_prlimit64, int, int, const struct linux_rlimit *, struct linux_rlimit *)
+DEFINE_SYSCALL0(sys_setsid)
+DEFINE_SYSCALL3(sys_setpriority,   int, int, int)
+DEFINE_SYSCALL2(sys_rt_sigsuspend, const uint64_t *, size_t)
 
 static const syscall_fn_t s_syscall_table[SYSCALL_MAX] = {
     [SYS_READ]            = wrap_sys_read,
@@ -2397,14 +2833,19 @@ static const syscall_fn_t s_syscall_table[SYSCALL_MAX] = {
     [SYS_GETPID]          = wrap_sys_getpid,
     [SYS_SOCKET]          = wrap_sys_socket,
     [SYS_CONNECT]         = wrap_sys_connect,
+    [SYS_ACCEPT]          = wrap_sys_accept,
     [SYS_SENDTO]          = wrap_sys_sendto,
     [SYS_RECVFROM]        = wrap_sys_recvfrom,
     [SYS_SENDMSG]         = wrap_sys_sendmsg,
     [SYS_RECVMSG]         = wrap_sys_recvmsg,
+    [SYS_SHUTDOWN]        = wrap_sys_shutdown,
     [SYS_BIND]            = wrap_sys_bind,
+    [SYS_LISTEN]          = wrap_sys_listen,
     [SYS_GETSOCKNAME]     = wrap_sys_getsockname,
     [SYS_GETPEERNAME]     = wrap_sys_getpeername,
+    [SYS_SOCKETPAIR]      = wrap_sys_socketpair,
     [SYS_SETSOCKOPT]      = wrap_sys_setsockopt,
+    [SYS_GETSOCKOPT]      = wrap_sys_getsockopt,
     [SYS_FORK]            = wrap_sys_fork,
     [SYS_VFORK]           = wrap_sys_fork,
     [SYS_EXECVE]          = wrap_sys_execve,
@@ -2420,30 +2861,42 @@ static const syscall_fn_t s_syscall_table[SYSCALL_MAX] = {
     [SYS_RENAME]          = wrap_sys_rename,
     [SYS_MKDIR]           = wrap_sys_mkdir,
     [SYS_RMDIR]           = wrap_sys_rmdir,
+    [SYS_LINK]            = wrap_sys_link,
     [SYS_UNLINK]          = wrap_sys_unlink,
     [SYS_SYMLINK]         = wrap_sys_symlink,
     [SYS_READLINK]        = wrap_sys_readlink,
+    [SYS_FCHMOD]          = wrap_sys_fchmod,
+    [SYS_UMASK]           = wrap_sys_umask,
     [SYS_GETTIMEOFDAY]    = wrap_sys_gettimeofday,
+    [SYS_GETRLIMIT]       = wrap_sys_getrlimit,
     [SYS_GETRUSAGE]       = wrap_sys_getrusage,
     [SYS_SYSINFO]         = wrap_sys_sysinfo,
     [SYS_GETUID]          = wrap_sys_getuid,
     [SYS_SYSLOG]          = wrap_sys_syslog,
     [SYS_GETGID]          = wrap_sys_getgid,
+    [SYS_SETUID]          = wrap_sys_setuid,
+    [SYS_SETGID]          = wrap_sys_setgid,
     [SYS_GETEUID]         = wrap_sys_geteuid,
     [SYS_GETEGID]         = wrap_sys_getegid,
     [SYS_SETPGID]         = wrap_sys_setpgid,
     [SYS_GETPPID]         = wrap_sys_getppid,
+    [SYS_SETSID]          = wrap_sys_setsid,
     [SYS_GETPGID]         = wrap_sys_getpgid,
+    [SYS_RT_SIGSUSPEND]   = wrap_sys_rt_sigsuspend,
+    [SYS_SETPRIORITY]     = wrap_sys_setpriority,
     [SYS_ARCH_PRCTL]      = wrap_sys_arch_prctl,
     [SYS_SYNC]            = wrap_sys_sync,
     [SYS_MOUNT]           = wrap_sys_mount,
     [SYS_UMOUNT2]         = wrap_sys_umount2,
     [SYS_REBOOT]          = wrap_sys_reboot,
+    [SYS_EPOLL_CREATE]    = wrap_sys_epoll_create,
     [SYS_GETDENTS64]      = wrap_sys_getdents64,
     [SYS_SET_TID_ADDRESS] = wrap_sys_set_tid_address,
     [SYS_CLOCK_GETTIME]   = wrap_sys_clock_gettime,
     [SYS_CLOCK_GETRES]    = wrap_sys_clock_getres,
     [SYS_EXIT_GROUP]      = wrap_sys_exit,
+    [SYS_EPOLL_WAIT]      = wrap_sys_epoll_wait,
+    [SYS_EPOLL_CTL]       = wrap_sys_epoll_ctl,
     [SYS_MKDIRAT]         = wrap_sys_mkdirat,
     [SYS_NEWFSTATAT]      = wrap_sys_newfstatat,
     [SYS_UNLINKAT]        = wrap_sys_unlinkat,
@@ -2451,8 +2904,12 @@ static const syscall_fn_t s_syscall_table[SYSCALL_MAX] = {
     [SYS_SYMLINKAT]       = wrap_sys_symlinkat,
     [SYS_READLINKAT]      = wrap_sys_readlinkat,
     [SYS_FACCESSAT]       = wrap_sys_faccessat,
+    [SYS_EPOLL_PWAIT]     = wrap_sys_epoll_pwait,
+    [SYS_ACCEPT4]         = wrap_sys_accept4,
+    [SYS_EPOLL_CREATE1]   = wrap_sys_epoll_create1,
     [SYS_DUP3]            = wrap_sys_dup3,
     [SYS_PIPE2]           = wrap_sys_pipe2,
+    [SYS_PRLIMIT64]       = wrap_sys_prlimit64,
 };
 
 int64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, syscall_saved_regs_t *regs) {
