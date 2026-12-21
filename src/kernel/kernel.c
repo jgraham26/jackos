@@ -42,12 +42,6 @@ void __attribute__((noreturn)) hcf(void) {
     }
 }
 
-void __attribute__((noreturn)) idle(void) {
-    while (1) {
-        __asm__ volatile ("sti; hlt");
-    }
-}
-
 static const char *probe_storage(void) {
     if (ahci_init() == 0) {
         block_device_t *sda = bdev_get("sda");

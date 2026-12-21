@@ -1,13 +1,13 @@
 #include "fs/pipe.h"
+#include "cpu/idt.h"
 #include "mem/kheap.h"
 #include "sched/sched.h"
 #include "sched/spinlock.h"
-#include "cpu/syscall.h"
 #include <string.h>
 #include <stdbool.h>
 #include <errno.h>
 
-#define PIPE_BUF_SIZE 4096
+#define PIPE_BUF_SIZE 65536
 
 typedef struct pipe_buf {
     uint8_t    data[PIPE_BUF_SIZE];
@@ -16,6 +16,8 @@ typedef struct pipe_buf {
     size_t     count;
     uint32_t   readers;
     uint32_t   writers;
+    thread_t  *wait_reader;
+    thread_t  *wait_writer;
     spinlock_t lock;
 } pipe_buf_t;
 
@@ -23,6 +25,26 @@ typedef struct pipe_end {
     pipe_buf_t *pipe;
     bool        is_writer;
 } pipe_end_t;
+
+static void pipe_ring_write(pipe_buf_t *p, const uint8_t *src, size_t len) {
+    size_t first = PIPE_BUF_SIZE - p->write_pos;
+    if (first > len) first = len;
+    memcpy(p->data + p->write_pos, src, first);
+    if (len > first) {
+        memcpy(p->data, src + first, len - first);
+    }
+    p->write_pos = (p->write_pos + len) & (PIPE_BUF_SIZE - 1);
+}
+
+static void pipe_ring_read(pipe_buf_t *p, uint8_t *dst, size_t len) {
+    size_t first = PIPE_BUF_SIZE - p->read_pos;
+    if (first > len) first = len;
+    memcpy(dst, p->data + p->read_pos, first);
+    if (len > first) {
+        memcpy(dst + first, p->data, len - first);
+    }
+    p->read_pos = (p->read_pos + len) & (PIPE_BUF_SIZE - 1);
+}
 
 static int64_t pipe_read(vfs_file_t *file, void *buf, size_t size) {
     if (!file || !file->node || !file->node->priv) return -EINVAL;
@@ -37,12 +59,14 @@ static int64_t pipe_read(vfs_file_t *file, void *buf, size_t size) {
 
         if (p->count > 0) {
             size_t to_read = (size < p->count) ? size : p->count;
-            for (size_t i = 0; i < to_read; i++) {
-                dst[i] = p->data[p->read_pos];
-                p->read_pos = (p->read_pos + 1) % PIPE_BUF_SIZE;
-            }
+            pipe_ring_read(p, dst, to_read);
             p->count -= to_read;
+
+            thread_t *w = p->wait_writer;
+            p->wait_writer = NULL;
             spinlock_irqrestore(&p->lock, flags);
+
+            if (w) sched_unblock_thread(w);
             return (int64_t)to_read;
         }
 
@@ -57,8 +81,11 @@ static int64_t pipe_read(vfs_file_t *file, void *buf, size_t size) {
             return -EAGAIN;
         }
 
-        spinlock_irqrestore(&p->lock, flags);
+        p->wait_reader = g_current_thread;
+        g_current_thread->state = THREAD_BLOCKED;
+        spinlock_release(&p->lock);
         sched_yield();
+        sti();
     }
 }
 
@@ -85,14 +112,15 @@ static int64_t pipe_write(vfs_file_t *file, const void *buf, size_t size) {
             size_t chunk = size - total_written;
             if (chunk > space) chunk = space;
 
-            for (size_t i = 0; i < chunk; i++) {
-                p->data[p->write_pos] = src[total_written + i];
-                p->write_pos = (p->write_pos + 1) % PIPE_BUF_SIZE;
-            }
+            pipe_ring_write(p, src + total_written, chunk);
             p->count += chunk;
             total_written += chunk;
 
+            thread_t *r = p->wait_reader;
+            p->wait_reader = NULL;
             spinlock_irqrestore(&p->lock, flags);
+
+            if (r) sched_unblock_thread(r);
             continue;
         }
 
@@ -101,8 +129,12 @@ static int64_t pipe_write(vfs_file_t *file, const void *buf, size_t size) {
             return (total_written > 0) ? (int64_t)total_written : -EAGAIN;
         }
 
-        spinlock_irqrestore(&p->lock, flags);
+        p->wait_writer = g_current_thread;
+        g_current_thread->state = THREAD_BLOCKED;
+        spinlock_release(&p->lock);
+
         sched_yield();
+        sti();
     }
 
     return (int64_t)total_written;
@@ -114,14 +146,25 @@ static void pipe_close(vfs_node_t *node) {
     pipe_end_t *end = (pipe_end_t *)node->priv;
     pipe_buf_t *p = end->pipe;
 
+    thread_t *wake = NULL;
     uint64_t flags = spinlock_irqsave(&p->lock);
     if (end->is_writer) {
         if (p->writers > 0) p->writers--;
+        if (p->writers == 0 && p->wait_reader) {
+            wake = p->wait_reader;
+            p->wait_reader = NULL;
+        }
     } else {
         if (p->readers > 0) p->readers--;
+        if (p->readers == 0 && p->wait_writer) {
+            wake = p->wait_writer;
+            p->wait_writer = NULL;
+        }
     }
     bool free_pipe = (p->readers == 0 && p->writers == 0);
     spinlock_irqrestore(&p->lock, flags);
+
+    if (wake) sched_unblock_thread(wake);
 
     if (free_pipe) {
         kfree(p);

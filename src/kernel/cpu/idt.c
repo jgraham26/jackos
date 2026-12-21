@@ -44,7 +44,7 @@ DECLARE_ISR(36); DECLARE_ISR(37); DECLARE_ISR(38); DECLARE_ISR(39);
 DECLARE_ISR(40); DECLARE_ISR(41); DECLARE_ISR(42); DECLARE_ISR(43);
 DECLARE_ISR(44); DECLARE_ISR(45); DECLARE_ISR(46); DECLARE_ISR(47);
 
-DECLARE_ISR(255);
+DECLARE_ISR(255); DECLARE_ISR(129);
 
 
 static void *isr_stub_table[48] = {
@@ -102,6 +102,7 @@ void init_idt() {
 
     // Set IDT gate for reserved vector 0xFF
     set_idt_gate(0xFF, isr_255, 0x08, IDT_GATE_INTERRUPT, 0);
+    set_idt_gate(129, isr_129, 0x08, IDT_GATE_INTERRUPT, 0);
 
     idtr.limit = sizeof(idt_entries) - 1; // Set IDTR limit
     idtr.base = (uint64_t)&idt_entries[0]; // Set IDTR base address
@@ -251,6 +252,11 @@ interrupt_frame_t* interrupt_dispatcher(interrupt_frame_t* frame) {
 
     // Account CPU time for the current process
     sched_account_cpu_time(proc, from_user);
+
+    if (frame->vector == 129) {
+        return sched_schedule(frame);
+    }
+
 
     // Handle exceptions 0-31
     if (frame->vector < 32) {

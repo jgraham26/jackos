@@ -20,7 +20,6 @@
 
 #define MSR_FS_BASE 0xC0000100
 
-extern void idle(void);
 extern void sched_switch_to_frame(interrupt_frame_t *frame);
 
 static thread_t *ready_queue_head = NULL;
@@ -39,6 +38,16 @@ static thread_t *idle_thread = NULL;
 spinlock_t s_sched_lock = SPINLOCK_INIT;
 
 extern volatile uint64_t g_ticks;
+
+void __attribute__((noreturn)) idle(void) {
+    while (1) {
+        if (ready_queue_head != NULL) {
+            sched_yield();
+            continue;
+        }
+        __asm__ volatile ("sti; hlt");
+    }
+}
 
 /* Internal helpers - Caller MUST hold s_sched_lock */
 void queue_push_unlocked(thread_t *t) {
@@ -136,11 +145,24 @@ static void sched_reap_dead_threads(void) {
     }
 }
 
+void queue_push_front_unlocked(thread_t *t) {
+    if (!ready_queue_head) {
+        t->next = NULL;
+        ready_queue_head = t;
+        ready_queue_tail = t;
+    } else {
+        t->next = ready_queue_head;
+        ready_queue_head = t;
+    }
+}
+
 void sched_unblock_thread(thread_t *t) {
+    if (!t) return;
+
     uint64_t flags = spinlock_irqsave(&s_sched_lock);
     if (t->state == THREAD_BLOCKED) {
         t->state = THREAD_READY;
-        queue_push_unlocked(t);
+        queue_push_front_unlocked(t);
     }
     spinlock_irqrestore(&s_sched_lock, flags);
 }
@@ -195,6 +217,7 @@ void thread_exit(void) {
     /* Restore target thread's FPU/SSE state */
     fpu_restore(g_current_thread->fpu_state);
     wrmsr(MSR_FS_BASE, next->fs_base);
+    s_last_fs_base = next->fs_base;
 
     sched_switch_to_frame(next->rsp);
 }
@@ -266,30 +289,29 @@ interrupt_frame_t *sched_schedule(interrupt_frame_t *current_frame) {
         return current_frame;
     }
 
-    if (g_current_thread->process) {
+    thread_t *prev_thread = g_current_thread;
+
+    if (prev_thread->process) {
         bool from_user = (current_frame->cs & 0x03) == 0x03;
-        sched_account_cpu_time(g_current_thread->process, from_user);
+        sched_account_cpu_time(prev_thread->process, from_user);
     }
 
-    g_current_thread->rsp = current_frame;
-    fpu_save(g_current_thread->fpu_state);
-
-    g_current_thread->fs_base = rdmsr(MSR_FS_BASE);
+    prev_thread->rsp = current_frame;
 
     uint64_t flags = spinlock_irqsave(&s_sched_lock);
 
-    uint64_t now_ns = tsc_get_monotonic_ns();
-    extern process_t *g_process_list_head;
     /* 1. Wake any expired sleeping threads */
-    sched_wake_sleeping_threads_unlocked();
+    if (s_sleep_queue_head) {
+        sched_wake_sleeping_threads_unlocked();
+    }
 
     /* 2. Handle outgoing thread state */
-    if (g_current_thread->state == THREAD_RUNNING && g_current_thread != idle_thread) {
-        g_current_thread->state = THREAD_READY;
-        queue_push_unlocked(g_current_thread);
-    } else if (g_current_thread->state == THREAD_DEAD) {
-        g_current_thread->zombie_next = s_dead_threads_head;
-        s_dead_threads_head = g_current_thread;
+    if (prev_thread->state == THREAD_RUNNING && prev_thread != idle_thread) {
+        prev_thread->state = THREAD_READY;
+        queue_push_unlocked(prev_thread);
+    } else if (prev_thread->state == THREAD_DEAD) {
+        prev_thread->zombie_next = s_dead_threads_head;
+        s_dead_threads_head = prev_thread;
         g_current_thread = NULL;
     }
 
@@ -298,7 +320,6 @@ interrupt_frame_t *sched_schedule(interrupt_frame_t *current_frame) {
     if (!next_thread) {
         next_thread = idle_thread;
     }
-
 
     next_thread->state = THREAD_RUNNING;
     g_current_thread = next_thread;
@@ -309,17 +330,34 @@ interrupt_frame_t *sched_schedule(interrupt_frame_t *current_frame) {
 
     spinlock_irqrestore(&s_sched_lock, flags);
 
-    for (process_t *p = g_process_list_head; p != NULL; p = p->global_next) {
-        if (p->state == PROC_ZOMBIE || p->itimer_real_expires_ns == 0) continue;
-    
-        if (now_ns >= p->itimer_real_expires_ns) {
-            if (p->itimer_real_interval_ns > 0) {
-                p->itimer_real_expires_ns = now_ns + p->itimer_real_interval_ns;
-            } else {
-                p->itimer_real_expires_ns = 0;
+    /* 4. Check ITIMER_REAL only when the timer tick has actually advanced */
+    if (g_ticks != s_last_itimer_tick) {
+        s_last_itimer_tick = g_ticks;
+        uint64_t now_ns = tsc_get_monotonic_ns();
+        extern process_t *g_process_list_head;
+        for (process_t *p = g_process_list_head; p != NULL; p = p->global_next) {
+            if (p->state == PROC_ZOMBIE || p->itimer_real_expires_ns == 0) continue;
+
+            if (now_ns >= p->itimer_real_expires_ns) {
+                if (p->itimer_real_interval_ns > 0) {
+                    p->itimer_real_expires_ns = now_ns + p->itimer_real_interval_ns;
+                } else {
+                    p->itimer_real_expires_ns = 0;
+                }
+                kernel_send_signal(p, SIGALRM);
             }
-            kernel_send_signal(p, SIGALRM);
         }
+    }
+
+    /* 5. Fast path: if we picked the exact same thread, skip FPU/CR3/MSR/TSS */
+    if (next_thread == prev_thread) {
+        return current_frame;
+    }
+
+    /* 6. Save outgoing FPU & FS_BASE only on an actual switch */
+    if (prev_thread->state != THREAD_DEAD) {
+        fpu_save(prev_thread->fpu_state);
+        prev_thread->fs_base = rdmsr(MSR_FS_BASE);
     }
 
     if (next_thread->kstack.top) {
@@ -332,11 +370,16 @@ interrupt_frame_t *sched_schedule(interrupt_frame_t *current_frame) {
         vmm_switch_pagemap(next_thread->pagemap);
     }
 
-    fpu_restore(g_current_thread->fpu_state);
+    fpu_restore(next_thread->fpu_state);
 
-    wrmsr(MSR_FS_BASE, next_thread->fs_base);
+    if (next_thread->fs_base != s_last_fs_base) {
+        wrmsr(MSR_FS_BASE, next_thread->fs_base);
+        s_last_fs_base = next_thread->fs_base;
+    }
 
-    sched_reap_dead_threads();
+    if (s_dead_threads_head) {
+        sched_reap_dead_threads();
+    }
 
     if (next_thread->process && (next_thread->rsp->cs & 0x03) == 0x03) {
         process_t *proc = next_thread->process;
@@ -358,12 +401,12 @@ interrupt_frame_t *sched_schedule(interrupt_frame_t *current_frame) {
             }
         }
     }
-    
+
     return next_thread->rsp;
 }
 
 void sched_yield(void) {
-    __asm__ volatile("int $32");
+    __asm__ volatile("int $129");
 }
 
 thread_t *thread_create_user(void (*entry_point)(), vmm_pagemap_t *pagemap, struct process *proc, uintptr_t initial_user_rsp) {
