@@ -31,6 +31,9 @@ uint64_t next_tid = 1;
 static thread_t *s_dead_threads_head = NULL;
 thread_t *s_sleep_queue_head = NULL;
 
+static uint64_t s_last_fs_base = 0;
+static uint64_t s_last_itimer_tick = 0;
+
 static thread_t *idle_thread = NULL;
 
 spinlock_t s_sched_lock = SPINLOCK_INIT;

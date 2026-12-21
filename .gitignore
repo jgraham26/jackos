@@ -8,3 +8,5 @@ build
 snapshot.txt
 *.bin
 .continue
+*.o
+*.a

@@ -27,6 +27,7 @@ int devfs_register_input_device(const char *name, const vfs_ops_t *ops, void *pr
 #define TIOCGPTN    0x80045430ULL
 #define TIOCSPTLCK  0x40045431ULL
 #define TIOCSCTTY   0x540EULL
+#define TIOCNOTTY 0x5422
 
 struct winsize {
     unsigned short ws_row;

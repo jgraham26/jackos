@@ -31,6 +31,7 @@ struct process;
 #define SIGSTOP   19
 #define SIGTSTP   20
 #define SIGVTALRM 26
+#define SIGWINCH  28
 
 #define NSIG      32
 

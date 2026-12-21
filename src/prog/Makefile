@@ -70,7 +70,6 @@ xorg:
 	@cp -av $(XORG_SYSROOT)/usr/lib/libXaw.so.7* $(SYSROOT)/usr/lib/
 	@cp -v $(XORG_SYSROOT)/usr/bin/xterm $(SYSROOT)/usr/bin/
 	@cp -av $(XORG_SYSROOT)/usr/lib/libncursesw.so* $(SYSROOT)/usr/lib
-	@cp -v $(XORG_SYSROOT)/usr/bin/dwm $(SYSROOT)/usr/bin
 	@mkdir -p $(SYSROOT)/etc/X11/xinit
 	@printf '%s\n' \
 		'Section "ServerFlags"' \

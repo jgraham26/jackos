@@ -2,7 +2,6 @@
 #include "fs/devfs.h"
 #include "mem/kheap.h"
 #include "mem/uaccess.h"
-#include "sched/process.h"
 #include "sched/sched.h"
 #include "sched/spinlock.h"
 #include <stdint.h>
@@ -10,8 +9,6 @@
 #include <stdio.h>
 #include <errno.h>
 #include "drivers/klog.h"
-#include "cpu/signal.h"
-#include "stdbool.h"
 
 typedef struct {
     uint16_t ws_row, ws_col, ws_xpixel, ws_ypixel;
@@ -60,12 +57,6 @@ static int64_t pty_master_read(vfs_file_t *file, void *buf, size_t count) {
     }
 }
 
-static void pty_send_signal(pty_t *pty, int sig) {
-    if (pty->fg_pgid <= 0) return;
-
-    proc_signal_pgrp(pty->fg_pgid, sig);
-}
-
 static int64_t pty_master_write(vfs_file_t *file, const void *buf, size_t count) {
     pty_t *pty = (pty_t *)file->node->priv;
     const uint8_t *src = (const uint8_t *)buf;
@@ -74,47 +65,9 @@ static int64_t pty_master_write(vfs_file_t *file, const void *buf, size_t count)
     uint64_t flags = spinlock_irqsave(&pty->lock);
     bool icrnl = (pty->termios.c_iflag & ICRNL) != 0;
     bool echo  = (pty->termios.c_lflag & ECHO)  != 0;
-    bool isig  = (pty->termios.c_lflag & ISIG)  != 0;
-
-    uint8_t vintr = pty->termios.c_cc[VINTR];
-    uint8_t vquit = pty->termios.c_cc[VQUIT];
-    uint8_t vsusp = pty->termios.c_cc[VSUSP];
-
-    int pending_sig = 0;
 
     for (size_t i = 0; i < count; i++) {
         uint8_t c = src[i];
-
-        if (isig) {
-            if (vintr && c == vintr) {
-                pending_sig = SIGINT;
-                if (echo) {
-                    const uint8_t rep[4] = { '^', 'C', '\r', '\n' };
-                    ring_write(&pty->s2m, rep, 4);
-                }
-                written++;
-                continue;
-            }
-            if (vquit && c == vquit) {
-                pending_sig = SIGQUIT;
-                if (echo) {
-                    const uint8_t rep[4] = { '^', '\\', '\r', '\n' };
-                    ring_write(&pty->s2m, rep, 4);
-                }
-                written++;
-                continue;
-            }
-            if (vsusp && c == vsusp) {
-                pending_sig = SIGTSTP;
-                if (echo) {
-                    const uint8_t rep[4] = { '^', 'Z', '\r', '\n' };
-                    ring_write(&pty->s2m, rep, 4);
-                }
-                written++;
-                continue;
-            }
-        }
-
         if (c == '\r' && icrnl) {
             c = '\n';
         }
@@ -134,19 +87,12 @@ static int64_t pty_master_write(vfs_file_t *file, const void *buf, size_t count)
     }
 
     spinlock_irqrestore(&pty->lock, flags);
-
-    if (pending_sig) {
-        pty_send_signal(pty, pending_sig);
-    }
-
     return (int64_t)written;
 }
 
 static int64_t pty_slave_read(vfs_file_t *file, void *buf, size_t count) {
     pty_t *pty = (pty_t *)file->node->priv;
     uint8_t *dst = (uint8_t *)buf;
-    process_t *proc = g_current_thread ? g_current_thread->process : NULL;
-
     while (1) {
         uint64_t flags = spinlock_irqsave(&pty->lock);
         if (pty->m2s.count > 0) {
@@ -159,11 +105,6 @@ static int64_t pty_slave_read(vfs_file_t *file, void *buf, size_t count) {
             return 0; /* EOF when master hangs up */
         }
         spinlock_irqrestore(&pty->lock, flags);
-
-        if (proc && (proc->sig_pending & ~proc->sig_blocked)) {
-            return -EINTR;
-        }
-
         if (file->flags & O_NONBLOCK) return -EAGAIN;
         sti();
         sched_yield();
@@ -224,22 +165,15 @@ static int64_t pty_ioctl(vfs_file_t *file, uint64_t req, void *arg) {
         case TIOCSWINSZ: {
             if (!arg || !validate_user_buffer(arg, sizeof(linux_winsize_t))) return -EFAULT;
             linux_winsize_t *ws = (linux_winsize_t *)arg;
-            bool changed = (pty->ws_row != ws->ws_row || pty->ws_col != ws->ws_col);
-            klog_printf("[PTY] TIOCSWINSZ %ux%u changed=%d fg=%d\n", ws->ws_row, ws->ws_col, changed, pty->fg_pgid);
             pty->ws_row = ws->ws_row;
             pty->ws_col = ws->ws_col;
             pty->ws_xpixel = ws->ws_xpixel;
             pty->ws_ypixel = ws->ws_ypixel;
-            if (changed) {
-                pty_send_signal(pty, SIGWINCH);
-            }
             return 0;
         }
         case TIOCSCTTY:
             if (pty_is_slave(file) && g_current_thread && g_current_thread->process) {
-                process_t *p = g_current_thread->process;
-                p->ctty = file->node;
-                pty->fg_pgid = (int32_t)(p->pgid ? p->pgid : p->pid);
+                g_current_thread->process->ctty = file->node;
             }
             return 0;
         case TCGETS:
@@ -253,26 +187,9 @@ static int64_t pty_ioctl(vfs_file_t *file, uint64_t req, void *arg) {
             if (!arg || !validate_user_buffer(arg, sizeof(struct termios))) return -EFAULT;
             memcpy(&pty->termios, arg, sizeof(struct termios));
             return 0;
-        case TIOCSPGRP:
-            if (!arg || !validate_user_buffer(arg, sizeof(int32_t))) return -EFAULT;
-            pty->fg_pgid = *(int32_t *)arg;
-            return 0;
         case TIOCGPGRP:
             if (!arg || !validate_user_buffer(arg, sizeof(int32_t))) return -EFAULT;
-            if (pty->fg_pgid) {
-                *(int32_t *)arg = pty->fg_pgid;
-            } else if (g_current_thread && g_current_thread->process) {
-                process_t *p = g_current_thread->process;
-                *(int32_t *)arg = (int32_t)(p->pgid ? p->pgid : p->pid);
-            } else {
-                *(int32_t *)arg = 0;
-            }
-            return 0;
-        case TIOCNOTTY:
-            if (g_current_thread && g_current_thread->process) {
-                g_current_thread->process->ctty = NULL;
-            }
-            return 0;
+            *(int32_t*)arg = (int32_t)(g_current_thread && g_current_thread->process ? g_current_thread->process->pgid : 0);
         default:
             klog_printf("[PTY] unknown ioctl req=%#llx on %s\n", req, file->node->name);
             return -ENOTTY;
@@ -281,27 +198,14 @@ static int64_t pty_ioctl(vfs_file_t *file, uint64_t req, void *arg) {
 
 static void pty_master_close(vfs_node_t *node) {
     pty_t *pty = (pty_t *)node->priv;
-    bool hangup = false;
-
-    uint64_t irq = spinlock_irqsave(&pty->lock);
     if (pty->master_open > 0) pty->master_open--;
-    if (pty->master_open == 0) {
-        hangup = true;
-        if (pty->slave_open == 0) pty->in_use = false;
-    }
-    spinlock_irqrestore(&pty->lock, irq);
-
-    if (hangup) {
-        pty_send_signal(pty, SIGHUP);
-    }
+    if (pty->master_open == 0 && pty->slave_open == 0) pty->in_use = false;
 }
 
 static void pty_slave_close(vfs_node_t *node) {
     pty_t *pty = (pty_t *)node->priv;
-    uint64_t irq = spinlock_irqsave(&pty->lock);
     if (pty->slave_open > 0) pty->slave_open--;
     if (pty->master_open == 0 && pty->slave_open == 0) pty->in_use = false;
-    spinlock_irqrestore(&pty->lock, irq);
 }
 
 static const vfs_ops_t s_pty_master_ops = {
@@ -318,9 +222,8 @@ static int pty_slave_open(vfs_node_t *node, uint32_t flags) {
     pty->slave_open++;
     spinlock_irqrestore(&pty->lock, irq);
 
-    if (g_current_thread && g_current_thread->process) {
-        process_t *p = g_current_thread->process;
-        if (!p->ctty) p->ctty = node;
+    if (g_current_thread && g_current_thread->process && !g_current_thread->process->ctty) {
+        g_current_thread->process->ctty = node;
     }
 
     return 0;

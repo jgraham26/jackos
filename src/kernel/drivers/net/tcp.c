@@ -11,6 +11,35 @@ extern socket_t *g_sockets[];
 extern spinlock_t g_sock_table_lock;
 extern uint32_t g_local_ip; /* Your kernel's IPv4 address in network byte order (10.0.2.15) */
 
+static void ring_write(uint8_t *ring, size_t ring_sz, size_t *tail, const uint8_t *src, size_t len) {
+    size_t first = ring_sz - *tail;
+    if (first > len) first = len;
+    memcpy(ring + *tail, src, first);
+    if (len > first) {
+        memcpy(ring, src + first, len - first);
+    }
+    *tail = (*tail + len) & (ring_sz - 1);
+}
+
+static void ring_read(uint8_t *ring, size_t ring_sz, size_t *head, uint8_t *dst, size_t len) {
+    size_t first = ring_sz - *head;
+    if (first > len) first = len;
+    memcpy(dst, ring + *head, first);
+    if (len > first) {
+        memcpy(dst + first, ring, len - first);
+    }
+    *head = (*head + len) & (ring_sz - 1);
+}
+
+static void ring_peek(const uint8_t *ring, size_t ring_sz, size_t head, uint8_t *dst, size_t len) {
+    size_t first = ring_sz - head;
+    if (first > len) first = len;
+    memcpy(dst, ring + head, first);
+    if (len > first) {
+        memcpy(dst + first, ring, len - first);
+    }
+}
+
 static uint16_t tcp_checksum(uint32_t src_ip, uint32_t dst_ip, const uint8_t *tcp_seg, size_t tcp_len) {
     uint32_t sum = 0;
 
@@ -122,12 +151,21 @@ void net_handle_tcp(uint32_t src_ip, uint32_t dst_ip, const uint8_t *payload, si
         return;
     }
 
-    /* Update ACK tracking */
-    if ((hdr->flags & TCP_ACK) && seg_ack > pcb->snd_una && seg_ack <= pcb->snd_nxt) {
-        pcb->snd_una = seg_ack;
+    /* Update ACK tracking & advance TX ring */
+    if ((hdr->flags & TCP_ACK) && (int32_t)(seg_ack - pcb->snd_una) > 0 &&
+        (int32_t)(seg_ack - pcb->snd_nxt) <= 0) {
+        uint32_t acked = seg_ack - pcb->snd_una;
+        if (acked > pcb->tx_count) acked = (uint32_t)pcb->tx_count;
+
+        pcb->tx_head  = (pcb->tx_head + acked) & (TCP_TX_BUF_SIZE - 1);
+        pcb->tx_count -= acked;
+        pcb->snd_una  = seg_ack;
+        pcb->retransmit_retries = 0;
+
         if (pcb->snd_una == pcb->snd_nxt) {
             pcb->retransmit_deadline_ns = 0;
-            pcb->retransmit_retries = 0;
+        } else {
+            pcb->retransmit_deadline_ns = tsc_get_monotonic_ns() + 500000000ULL;
         }
     }
 
@@ -142,17 +180,16 @@ void net_handle_tcp(uint32_t src_ip, uint32_t dst_ip, const uint8_t *payload, si
         return;
     }
 
-    /* Handle incoming payload bytes in order */
+    /* Handle incoming payload bytes in order (fast 2-chunk memcpy) */
     bool need_ack = false;
     if (data_len > 0 && seg_seq == pcb->rcv_nxt) {
         size_t space = TCP_RX_BUF_SIZE - pcb->rx_count;
         size_t to_copy = (data_len < space) ? data_len : space;
-        for (size_t i = 0; i < to_copy; i++) {
-            pcb->rx_buf[pcb->rx_tail] = data[i];
-            pcb->rx_tail = (pcb->rx_tail + 1) % TCP_RX_BUF_SIZE;
+        if (to_copy > 0) {
+            ring_write(pcb->rx_buf, TCP_RX_BUF_SIZE, &pcb->rx_tail, data, to_copy);
+            pcb->rx_count += to_copy;
+            pcb->rcv_nxt  += (uint32_t)to_copy;
         }
-        pcb->rx_count += to_copy;
-        pcb->rcv_nxt  += (uint32_t)to_copy;
         need_ack = true;
     } else if (data_len > 0) {
         /* Duplicate or out-of-order segment: re-ACK expected rcv_nxt */
@@ -196,8 +233,16 @@ void tcp_timer_tick(void) {
                 pcb->retransmit_deadline_ns = 0;
                 continue;
             }
-            tcp_send_segment(s, pcb->retransmit_seq, pcb->rcv_nxt,
-                             pcb->retransmit_flags, pcb->retransmit_buf, pcb->retransmit_len);
+            if (pcb->state == TCP_SYN_SENT || pcb->tx_count == 0) {
+                tcp_send_segment(s, pcb->retransmit_seq, pcb->rcv_nxt,
+                                 pcb->retransmit_flags, pcb->retransmit_buf, pcb->retransmit_len);
+            } else {
+                size_t chunk = pcb->tx_count;
+                if (chunk > 1400) chunk = 1400;
+                uint8_t tmp[1400];
+                ring_peek(pcb->tx_buf, TCP_TX_BUF_SIZE, pcb->tx_head, tmp, chunk);
+                tcp_send_segment(s, pcb->snd_una, pcb->rcv_nxt, TCP_ACK | TCP_PSH, tmp, chunk);
+            }
             pcb->retransmit_deadline_ns = now + (500000000ULL << (pcb->retransmit_retries > 3 ? 3 : pcb->retransmit_retries));
         }
     }
@@ -251,27 +296,46 @@ int64_t tcp_send(socket_t *sock, const void *buf, size_t len) {
     size_t total_sent = 0;
 
     while (total_sent < len) {
-        size_t chunk = len - total_sent;
-        if (chunk > 1400) chunk = 1400; /* Stay well under 1500 MTU */
-
         uint64_t flags = spinlock_irqsave(&sock->lock);
-        uint32_t seq = pcb->snd_nxt;
-        pcb->snd_nxt += (uint32_t)chunk;
-        tcp_send_segment(sock, seq, pcb->rcv_nxt, TCP_ACK | TCP_PSH, src + total_sent, chunk);
-        tcp_arm_retransmit(pcb, seq, TCP_ACK | TCP_PSH, src + total_sent, chunk);
+        if (pcb->reset) {
+            spinlock_irqrestore(&sock->lock, flags);
+            return -ECONNRESET;
+        }
+
+        uint32_t wnd = pcb->snd_wnd ? pcb->snd_wnd : 1400;
+        if (wnd > TCP_TX_BUF_SIZE) wnd = TCP_TX_BUF_SIZE;
+
+        size_t avail = (wnd > pcb->tx_count) ? (wnd - pcb->tx_count) : 0;
+
+        if (avail > 0) {
+            size_t chunk = len - total_sent;
+            if (chunk > 1400) chunk = 1400;
+            if (chunk > avail) chunk = avail;
+
+            uint32_t seq = pcb->snd_nxt;
+            ring_write(pcb->tx_buf, TCP_TX_BUF_SIZE, &pcb->tx_tail, src + total_sent, chunk);
+            pcb->tx_count += chunk;
+            pcb->snd_nxt  += (uint32_t)chunk;
+
+            if (pcb->retransmit_deadline_ns == 0) {
+                pcb->retransmit_deadline_ns = tsc_get_monotonic_ns() + 500000000ULL;
+            }
+
+            tcp_send_segment(sock, seq, pcb->rcv_nxt, TCP_ACK | TCP_PSH, src + total_sent, chunk);
+            spinlock_irqrestore(&sock->lock, flags);
+            total_sent += chunk;
+            continue;
+        }
+
         spinlock_irqrestore(&sock->lock, flags);
 
-        /* Wait for peer ACK before sending next chunk to keep flow control simple */
-        while (pcb->snd_una < pcb->snd_nxt && !pcb->reset) {
-            if (g_current_thread && g_current_thread->process) {
-                process_t *p = g_current_thread->process;
-                if (p->sig_pending & ~p->sig_blocked) return total_sent ? (int64_t)total_sent : -EINTR;
-            }
-            __asm__ volatile("sti");
-            sched_yield();
+        /* Window is full: yield until peer ACKs free up space */
+        if (g_current_thread && g_current_thread->process) {
+            process_t *p = g_current_thread->process;
+            if (p->sig_pending & ~p->sig_blocked) return total_sent ? (int64_t)total_sent : -EINTR;
         }
-        if (pcb->reset) return -ECONNRESET;
-        total_sent += chunk;
+        __asm__ volatile("sti");
+        sched_yield();
     }
 
     return (int64_t)total_sent;
@@ -286,11 +350,7 @@ int64_t tcp_recv(socket_t *sock, void *buf, size_t len, bool nonblock) {
         uint64_t flags = spinlock_irqsave(&sock->lock);
         if (pcb->rx_count > 0) {
             size_t to_copy = (len < pcb->rx_count) ? len : pcb->rx_count;
-            uint8_t *dst = (uint8_t *)buf;
-            for (size_t i = 0; i < to_copy; i++) {
-                dst[i] = pcb->rx_buf[pcb->rx_head];
-                pcb->rx_head = (pcb->rx_head + 1) % TCP_RX_BUF_SIZE;
-            }
+            ring_read(pcb->rx_buf, TCP_RX_BUF_SIZE, &pcb->rx_head, (uint8_t *)buf, to_copy);
             pcb->rx_count -= to_copy;
             spinlock_irqrestore(&sock->lock, flags);
             return (int64_t)to_copy;

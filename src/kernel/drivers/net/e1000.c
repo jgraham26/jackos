@@ -204,6 +204,9 @@ int e1000_send_packet(const void *data, size_t len) {
 void e1000_poll(void) {
     if (!g_mmio) return;
 
+    uint16_t last_processed = 0;
+    bool processed_any = false;
+
     while (g_rx_ring[g_rx_cur].status & E1000_RXD_STAT_DD) {
         e1000_rx_desc_t *desc = &g_rx_ring[g_rx_cur];
         uint16_t len = desc->length;
@@ -214,9 +217,13 @@ void e1000_poll(void) {
         }
 
         desc->status = 0;
-        uint16_t old_cur = g_rx_cur;
+        last_processed = g_rx_cur;
         g_rx_cur = (g_rx_cur + 1) % E1000_NUM_RX_DESC;
-        e1000_write(E1000_REG_RDT, old_cur);
+        processed_any = true;
+    }
+
+    if (processed_any) {
+        e1000_write(E1000_REG_RDT, last_processed);
     }
 }
 

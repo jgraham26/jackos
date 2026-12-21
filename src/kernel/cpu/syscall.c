@@ -293,8 +293,8 @@ int64_t sys_open(const char* path, int flags, int mode) {
         return (int64_t)fd;
     }
 
-    if (strcmp(full_path, "/dev/tty") == 0) {
-        if (proc->ctty && proc->ctty->priv) snprintf(full_path, sizeof(full_path), "/dev/pts/%u", ((pty_t*)proc->ctty->priv)->id);
+    if (strcmp(full_path, "/dev/tty") == 0 && proc->ctty != NULL && proc->ctty->priv != NULL) {
+        snprintf(full_path, sizeof(full_path), "/dev/pts/%u", ((pty_t*)proc->ctty->priv)->id);
     }
 
     vfs_file_t *f = vfs_open(full_path, (uint32_t)flags);
@@ -1879,20 +1879,14 @@ int64_t sys_nanosleep(const struct linux_timeval* ts, struct linux_timeval* unus
         return -EINVAL;
     }
 
-    uint32_t remaining_ms = (uint32_t)(ts->tv_sec * 1000 + ts->tv_usec / 1000000L);
-    process_t *proc = g_current_thread ? g_current_thread->process : NULL;
+    uint32_t ms = (uint32_t)(ts->tv_sec * 1000 + ts->tv_usec / 1000000L);
+    sleep_ms(ms);
 
-    while (remaining_ms > 0) {
-        if (proc && (proc->sig_pending & ~proc->sig_blocked)) {
+    if (g_current_thread && g_current_thread->process) {
+        process_t *proc = g_current_thread->process;
+        if (proc->sig_pending & ~proc->sig_blocked) {
             return -EINTR;
         }
-        uint32_t chunk = (remaining_ms > 10) ? 10 : remaining_ms;
-        sleep_ms(chunk);
-        remaining_ms -= chunk;
-    }
-
-    if (proc && (proc->sig_pending & ~proc->sig_blocked)) {
-        return -EINTR;
     }
     return 0;
 }

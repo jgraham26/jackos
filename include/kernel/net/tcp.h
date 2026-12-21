@@ -37,7 +37,9 @@ typedef struct {
     uint16_t urgent_ptr;
 } __attribute__((packed)) tcp_hdr_t;
 
-#define TCP_RX_BUF_SIZE 16384
+/* Must be powers of 2 for bitmask wrapping */
+#define TCP_RX_BUF_SIZE 65536
+#define TCP_TX_BUF_SIZE 65536
 
 typedef struct tcp_pcb {
     tcp_state_t state;
@@ -51,6 +53,13 @@ typedef struct tcp_pcb {
     size_t      rx_head;
     size_t      rx_tail;
     size_t      rx_count;
+
+    /* Stream TX ring buffer (unacknowledged bytes in flight) */
+    uint8_t     tx_buf[TCP_TX_BUF_SIZE];
+    size_t      tx_head;
+    size_t      tx_tail;
+    size_t      tx_count;
+
     bool        peer_closed;  /* Received FIN from peer */
     bool        reset;        /* Received RST from peer */
 
