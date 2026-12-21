@@ -1,4 +1,5 @@
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 #include <stdio.h>
 #include "sched/process.h"
@@ -281,6 +282,7 @@ int64_t sys_fork(syscall_saved_regs_t *regs) {
     memcpy(child_proc->comm, parent_proc->comm, sizeof(child_proc->comm));
     memcpy(child_proc->cmdline, parent_proc->cmdline, sizeof(child_proc->cmdline));
     child_proc->cmdline_len = parent_proc->cmdline_len;
+    child_proc->ctty = parent_proc->ctty;
 
     child_proc->utime_ns = 0;
     child_proc->stime_ns = 0;
@@ -375,6 +377,7 @@ int64_t sys_exit(int status) {
                 proc->fd_table[i] = NULL;
             }
         }
+        proc->ctty = NULL;
 
         uint64_t flags = spinlock_irqsave(&s_sched_lock);
         proc->exit_status = (status & 0xFF) << 8;
@@ -644,7 +647,6 @@ int64_t sys_execve(const char *path, char *const argv[], char *const envp[], sys
     }
     proc->cmdline_len = pos;
     
-    klog_printf("[EXECVE] kpath='%s' argc=%d envc=%d\n", kpath, argc, envc);
     /* 4. Open and read executable binary via VFS (resolving #! shebangs up to 4 hops) */
     int shebang_depth = 0;
     size_t file_size = 0;
@@ -916,4 +918,19 @@ cleanup_args:
         if (kargv[i]) kfree(kargv[i]);
     }
     return err_code;
+}
+
+void proc_signal_pgrp(int32_t pgid, int sig) {
+    if (pgid <= 0 || sig <= 0 || sig >= NSIG) {
+        return;
+    }
+
+    for (process_t *p = g_process_list_head; p != NULL; p = p->global_next) {
+        if (p->state != PROC_ACTIVE) {
+            continue;
+        }
+        if ((int32_t)p->pgid == pgid || (int32_t)p->pid == pgid) {
+            kernel_send_signal(p, sig);
+        }
+    }
 }
