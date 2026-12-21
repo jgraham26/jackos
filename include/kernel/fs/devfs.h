@@ -24,6 +24,9 @@ int devfs_register_input_device(const char *name, const vfs_ops_t *ops, void *pr
 #define TIOCSWINSZ  0x5414
 #define TIOCGPGRP   0x540F
 #define TIOCSPGRP   0x5410
+#define TIOCGPTN    0x80045430ULL
+#define TIOCSPTLCK  0x40045431ULL
+#define TIOCSCTTY   0x540EULL
 
 struct winsize {
     unsigned short ws_row;
@@ -37,6 +40,9 @@ struct winsize {
 #define ECHO        0000010
 #define ECHOE       0000020
 #define ECHOK       0000040
+#define VINTR     0   /* c_cc[VINTR] = 0x03 (Ctrl+C) */
+#define VQUIT     1   /* c_cc[VQUIT] = 0x1c (Ctrl+\) */
+#define VSUSP     10  /* c_cc[VSUSP] = 0x1a (Ctrl+Z) */
 
 #define ICRNL   0000400
 

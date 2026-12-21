@@ -3,7 +3,7 @@
 #include "drivers/klog.h"
 #include "fs/vfs.h"
 #include "fs/bdev.h"
-#include "kernel.h"
+#include "fs/pty.h"
 #include "mem/kheap.h"
 #include "drivers/serial.h"
 #include "drivers/ps2_kbd.h"
@@ -321,8 +321,6 @@ static int64_t dev_console_ioctl(vfs_file_t *file, uint64_t request, void *arg) 
         case TCSETSF:
             if (!arg) return -EFAULT;
             memcpy(&s_console_termios, arg, sizeof(struct termios));
-            klog_printf("[TTY] TCSETS lflag=%#x iflag=%#x\n",
-                          s_console_termios.c_lflag, s_console_termios.c_iflag);
             return 0;
 
         case TIOCGWINSZ: {
@@ -405,7 +403,6 @@ static int64_t dev_console_ioctl(vfs_file_t *file, uint64_t request, void *arg) 
             int mode = (int)(uintptr_t)arg;
             if (mode != KD_TEXT && mode != KD_GRAPHICS) return -EINVAL;
             terminal_set_graphics_mode(mode == KD_GRAPHICS);
-            klog_printf("[TTY] KDSETMODE -> %s\n", mode == KD_GRAPHICS ? "KD_GRAPHICS" : "KD_TEXT");
             return 0;
         }
 
@@ -632,6 +629,59 @@ vfs_node_t *devfs_get_root(void) {
     return &g_devfs_root;
 }
 
+static devfs_node_t *g_pts_dir_node;
+
+/* In devfs_2.c */
+static vfs_node_t *devfs_pts_lookup(vfs_node_t *dir, const char *name) {
+    (void)dir;
+    if (!name) return NULL;
+    if (strcmp(name, ".") == 0)  return g_pts_dir_node ? &g_pts_dir_node->vfs_node : NULL;
+    if (strcmp(name, "..") == 0) return &g_devfs_root;
+
+    return pty_lookup_pts(name); /* was: node */
+}
+
+static int devfs_pts_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
+    (void)dir;
+    if (!out) return -1;
+
+    if (index == 0) {
+        strcpy(out->name, ".");
+        out->inode = g_pts_dir_node ? g_pts_dir_node->vfs_node.inode : 4;
+        out->type = VFS_DIRECTORY;
+        return 0;
+    }
+    if (index == 1) {
+        strcpy(out->name, "..");
+        out->inode = g_devfs_root.inode;
+        out->type = VFS_DIRECTORY;
+        return 0;
+    }
+
+    uint32_t id = 0;
+    if (pty_get_active_id(index - 2, &id) == 0) {
+        snprintf(out->name, sizeof(out->name), "%u", id);
+        out->inode = 2000 + id;
+        out->type = VFS_CHARDEVICE;
+        return 0;
+    }
+
+    return -1;
+}
+
+static const vfs_ops_t devfs_pts_dir_ops = {
+    .open = dev_generic_open,
+    .close = dev_generic_close,
+    .read = NULL,
+    .write = NULL,
+    .lookup = devfs_pts_lookup,
+    .readdir = devfs_pts_readdir,
+    .create = NULL,
+    .mkdir = NULL,
+};
+
+static const vfs_ops_t s_null_ops = {0};
+
 void devfs_init(void) {
     memset(&g_devfs_root, 0, sizeof(vfs_node_t));
     strcpy(g_devfs_root.name, "dev");
@@ -655,6 +705,20 @@ void devfs_init(void) {
         g_dev_list = g_input_dir_node;
     }
 
+    g_pts_dir_node = (devfs_node_t*)kmalloc(sizeof(devfs_node_t));
+    if (g_pts_dir_node) {
+        memset(g_pts_dir_node, 0, sizeof(devfs_node_t));
+        strcpy(g_pts_dir_node->name, "pts");
+        strcpy(g_pts_dir_node->vfs_node.name, "pts");
+        g_pts_dir_node->vfs_node.inode  = s_dev_inode++;
+        g_pts_dir_node->vfs_node.flags  = VFS_DIRECTORY;
+        g_pts_dir_node->vfs_node.ops    = (vfs_ops_t *)&devfs_pts_dir_ops;
+        g_pts_dir_node->vfs_node.parent = &g_devfs_root;
+
+        g_pts_dir_node->next = g_dev_list;
+        g_dev_list = g_pts_dir_node;
+    }
+
     /* Register standard character devices */
     devfs_register_device("null",    &dev_null_ops,    NULL);
     devfs_register_device("zero",    &dev_zero_ops,    NULL);
@@ -669,4 +733,5 @@ void devfs_init(void) {
     devfs_register_device("tty5",    &dev_console_ops, NULL);
     devfs_register_device("tty6",    &dev_console_ops, NULL);
     devfs_register_device("tty7",    &dev_console_ops, NULL);
+    devfs_register_device("ptmx", &s_null_ops, NULL);
 }

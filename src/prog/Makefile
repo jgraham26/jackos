@@ -26,8 +26,7 @@ tcc: musl
 
 busybox: musl
 	$(MAKE) -C busybox -j$$(nproc)
-	@printf "%s\n" "/usr/bin/busybox --install -s /usr/bin" \
-					"ln -s /usr/bin/busybox /bin/sh" > $(SYSROOT)/etc/profile
+	@printf "%s\n" "/usr/bin/busybox --install -s /usr/bin" > $(SYSROOT)/etc/profile
 
 init: musl
 	$(CC) -o $(SYSROOT)/bin/init init/main.c $(CFLAGS) $(LDFLAGS)
@@ -68,7 +67,9 @@ xorg:
 	@cp -av $(XORG_SYSROOT)/usr/lib/libXaw7.so*    $(SYSROOT)/usr/lib/
 	@cp -v $(XORG_SYSROOT)/usr/bin/xinit $(SYSROOT)/usr/bin/
 	@cp -v $(XORG_SYSROOT)/usr/bin/startx $(SYSROOT)/usr/bin/
-	@cp -a $(XORG_SYSROOT)/usr/lib/libXaw.so.7* $(SYSROOT)/usr/lib/
+	@cp -av $(XORG_SYSROOT)/usr/lib/libXaw.so.7* $(SYSROOT)/usr/lib/
+	@cp -v $(XORG_SYSROOT)/usr/bin/xterm $(SYSROOT)/usr/bin/
+	@cp -av $(XORG_SYSROOT)/usr/lib/libncursesw.so* $(SYSROOT)/usr/lib
 	@mkdir -p $(SYSROOT)/etc/X11/xinit
 	@printf '%s\n' \
 		'Section "ServerFlags"' \

@@ -66,6 +66,8 @@ typedef struct process {
     uint64_t itimer_real_interval_ns;  /* Reload interval in ns (0 = one-shot) */
     uint64_t itimer_virt_rem_ns;       /* Remaining user CPU ns (0 = disarmed) */
     uint64_t itimer_virt_interval_ns;  /* Reload user CPU interval in ns */
+
+    vfs_node_t *ctty; // controlling terminal
 } process_t;
 
 

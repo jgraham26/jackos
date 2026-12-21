@@ -26,6 +26,7 @@
 #define SYS_WRITEV 20
 #define SYS_ACCESS 21
 #define SYS_PIPE 22
+#define SYS_SELECT 23
 #define SYS_SCHED_YIELD  24
 #define SYS_DUP   32
 #define SYS_DUP2  33
@@ -67,7 +68,9 @@
 #define SYS_UNLINK     87
 #define SYS_SYMLINK    88
 #define SYS_READLINK   89
+#define SYS_CHMOD      90
 #define SYS_FCHMOD     91
+#define SYS_CHOWN      92
 #define SYS_UMASK     95
 #define SYS_GETTIMEOFDAY 96
 #define SYS_GETRLIMIT 97
@@ -84,7 +87,10 @@
 #define SYS_GETPPID  110
 #define SYS_GETPGRP 111
 #define SYS_SETSID  112
+#define SYS_SETRESUID 117
+#define SYS_SETRESGID 119
 #define SYS_GETPGID 121
+#define SYS_GETSID 124
 #define SYS_RT_SIGSUSPEND 130
 #define SYS_SETPRIORITY 141
 #define SYS_ARCH_PRCTL 158
@@ -289,3 +295,8 @@ typedef struct {
 typedef struct {
     epoll_item_t items[MAX_EPOLL_ITEMS];
 } epoll_instance_t;
+
+#define FD_SETSIZE 1024
+typedef struct {
+    uint64_t fds_bits[FD_SETSIZE / 64];
+} linux_fd_set_t;

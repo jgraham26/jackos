@@ -46,6 +46,8 @@ cp -fL "${ROOTFS_DIR}/usr/lib/libc.so" "${STAGE_ROOT}/lib/libc.so"
 chmod 755 "${STAGE_ROOT}/lib/libc.so"
 ln -sf libc.so "${STAGE_ROOT}/lib/ld-musl-x86_64.so.1"
 ln -sf ../../lib/libc.so "${STAGE_ROOT}/usr/lib/libc.so"
+ln -sf /usr/bin/busybox "${STAGE_ROOT}/bin/sh"
+ln -sf /usr/bin/Xorg "${STAGE_ROOT}/usr/bin/X"
 printf "/lib\n/usr/lib\n" > "${STAGE_ROOT}/etc/ld-musl-x86_64.path"
 
 
