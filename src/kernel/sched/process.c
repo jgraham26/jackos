@@ -376,19 +376,21 @@ int64_t sys_exit(int status) {
             }
         }
 
+        process_t *zombies_to_reap = NULL;
+
         uint64_t flags = spinlock_irqsave(&s_sched_lock);
         proc->exit_status = (status & 0xFF) << 8;
         proc->state = PROC_ZOMBIE;
 
-        /* Detach any living children so they don't reference a freed parent later */
+        /* Detach living children and collect orphaned zombies to reap outside the lock */
         process_t *child = proc->children_head;
         while (child) {
             process_t *next_child = child->sibling_next;
             child->parent = NULL;
             child->sibling_next = NULL;
             if (child->state == PROC_ZOMBIE) {
-                /* Reap orphaned zombies */
-                process_destroy(child);
+                child->sibling_next = zombies_to_reap;
+                zombies_to_reap = child;
             }
             child = next_child;
         }
@@ -399,6 +401,14 @@ int64_t sys_exit(int status) {
             sched_wake_waiters_unlocked(proc->parent, proc->pid);
         }
         spinlock_irqrestore(&s_sched_lock, flags);
+
+        /* Safe to destroy now that s_sched_lock is released */
+        while (zombies_to_reap) {
+            process_t *next_z = zombies_to_reap->sibling_next;
+            zombies_to_reap->sibling_next = NULL;
+            process_destroy(zombies_to_reap);
+            zombies_to_reap = next_z;
+        }
     }
 
     thread_exit();

@@ -75,7 +75,7 @@ void handle_pending_signals(struct syscall_saved_regs *regs, int64_t *sys_ret_ra
 
         /* 1. Default action (SIG_DFL) */
         if (act->sa_handler == SIG_DFL) {
-            if (sig == SIGINT || sig == SIGKILL || sig == SIGTERM || sig == SIGSEGV || sig == SIGALRM || sig == SIGVTALRM) {
+            if (sig == SIGINT || sig == SIGKILL || sig == SIGTERM || sig == SIGSEGV || sig == SIGALRM || sig == SIGVTALRM || sig == SIGHUP) {
                 klog_printf("[SIGNAL] Process PID %llu killed by signal %d\n", proc->pid, sig);
                 sys_exit(128 + sig);
             }

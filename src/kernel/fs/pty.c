@@ -190,6 +190,36 @@ static int64_t pty_ioctl(vfs_file_t *file, uint64_t req, void *arg) {
         case TIOCGPGRP:
             if (!arg || !validate_user_buffer(arg, sizeof(int32_t))) return -EFAULT;
             *(int32_t*)arg = (int32_t)(g_current_thread && g_current_thread->process ? g_current_thread->process->pgid : 0);
+            return 0;
+        case TCFLSH: {
+            int queue = (int)(uintptr_t)arg;
+            bool is_master = pty_is_master(file);
+            pty_ring_t *in_ring = is_master ? &pty->s2m : &pty->m2s;
+            pty_ring_t *out_ring = is_master ? &pty->m2s : &pty->s2m;
+
+            uint64_t flags = spinlock_irqsave(&pty->lock);
+            if (queue == TCIFLUSH || queue == TCIOFLUSH) {
+                in_ring->head = 0;
+                in_ring->tail = 0;
+                in_ring->count = 0;
+            }
+            if (queue == TCOFLUSH || queue == TCIOFLUSH) {
+                out_ring->head = 0;
+                out_ring->tail = 0;
+                out_ring->count = 0;
+            }
+            spinlock_irqrestore(&pty->lock, flags);
+            return 0;
+        }
+        case TIOCSPGRP: {
+            if (!arg || !validate_user_buffer(arg, sizeof(int32_t))) return -EFAULT;
+            int32_t pgrp = *(int32_t *)arg;
+            if (pgrp <= 0) return -EINVAL;
+            if (g_current_thread && g_current_thread->process) {
+                g_current_thread->process->pgid = (uint64_t)pgrp;
+            }
+            return 0;
+        }
         default:
             klog_printf("[PTY] unknown ioctl req=%#llx on %s\n", req, file->node->name);
             return -ENOTTY;

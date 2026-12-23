@@ -2788,6 +2788,23 @@ int64_t sys_setresgid(uint32_t rgid, uint32_t egid, uint32_t sgid) {
     return 0;
 }
 
+int64_t sys_tkill(int tid, int sig) {
+    if (sig < 0 || sig >= NSIG) return -EINVAL;
+
+    process_t *p = NULL;
+    for (process_t *curr = g_process_list_head; curr; curr = curr->global_next) {
+        if ((int)curr->pid == tid) {
+            p = curr;
+            break;
+        }
+    }
+    if (!p) return -ESRCH;
+    if (sig > 0) {
+        kernel_send_signal(p, sig);
+    }
+    return 0;
+}
+
 
 // define syscall wrappers
 
