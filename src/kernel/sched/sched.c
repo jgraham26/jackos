@@ -3,10 +3,12 @@
 #include "cpu/gdt.h"
 #include "cpu/idt.h"
 #include "cpu/tsc.h"
+#include "errno.h"
 #include "io.h"
 #include "cpu/signal.h"
 #include "mem/kstack.h"
 #include <stdbool.h>
+#include "mem/uaccess.h"
 #include "sched/process.h"
 #include "sched/spinlock.h"
 #include "sched/sched.h"
@@ -36,8 +38,11 @@ static uint64_t s_last_itimer_tick = 0;
 static thread_t *idle_thread = NULL;
 
 spinlock_t s_sched_lock = SPINLOCK_INIT;
+thread_t *g_thread_list_head = NULL;
 
 extern volatile uint64_t g_ticks;
+
+thread_t *s_futex_queue_head = NULL;
 
 void __attribute__((noreturn)) idle(void) {
     while (1) {
@@ -168,11 +173,13 @@ void sched_unblock_thread(thread_t *t) {
 }
 
 void thread_exit(void) {
-    __asm__ volatile("cli");
+    cli();
 
     if (g_current_thread->clear_child_tid && g_current_thread->pagemap) {
         if (vmm_read_cr3() == g_current_thread->pagemap->pml4_phys) {
-            *g_current_thread->clear_child_tid = 0;
+            int *ctid = g_current_thread->clear_child_tid;
+            *ctid = 0;
+            futex_wake((uint32_t *)ctid, 1);
         }
         g_current_thread->clear_child_tid = NULL;
     }
@@ -184,6 +191,16 @@ void thread_exit(void) {
         sched_account_cpu_time(dead_thread->process, false);
     }
     dead_thread->state = THREAD_DEAD;
+
+    thread_t **pp = &g_thread_list_head;
+    while (*pp) {
+        if (*pp == dead_thread) {
+            *pp = dead_thread->all_next;
+            dead_thread->all_next = NULL;
+            break;
+        }
+        pp = &(*pp)->all_next;
+    }
 
     /* Enqueue to dead list for deferred reaping */
     dead_thread->zombie_next = s_dead_threads_head;
@@ -263,6 +280,9 @@ thread_t *thread_create(void (*entry_point)(void), vmm_pagemap_t *pagemap) {
     frame->ss = 0x10;                         /* Kernel Data Segment */
 
     t->rsp = frame;
+
+    t->all_next = g_thread_list_head;
+    g_thread_list_head = t;
 
     if (entry_point != idle) {
         queue_push_unlocked(t);
@@ -360,6 +380,15 @@ interrupt_frame_t *sched_schedule(interrupt_frame_t *current_frame) {
         prev_thread->fs_base = rdmsr(MSR_FS_BASE);
     }
 
+    if (!next_thread->pagemap || next_thread->pagemap->pml4_phys == 0) {
+        klog_printf("[SCHED] BUG: tid=%llu proc=%p pagemap=%p pml4=0x%llx\n",
+                    next_thread->tid,
+                    next_thread->process,
+                    next_thread->pagemap,
+                    next_thread->pagemap ? next_thread->pagemap->pml4_phys : 0);
+        hcf();
+    }
+
     if (next_thread->kstack.top) {
         gdt_set_kernel_stack(next_thread->kstack.top);
         g_bsp_cpu.kernel_rsp = next_thread->kstack.top;
@@ -383,7 +412,7 @@ interrupt_frame_t *sched_schedule(interrupt_frame_t *current_frame) {
 
     if (next_thread->process && (next_thread->rsp->cs & 0x03) == 0x03) {
         process_t *proc = next_thread->process;
-        uint32_t active = proc->sig_pending & ~proc->sig_blocked;
+        uint32_t active = g_current_thread->sig_pending & ~g_current_thread->sig_blocked;
 
         if (active) {
             for (int sig = 1; sig < NSIG; sig++) {
@@ -392,9 +421,7 @@ interrupt_frame_t *sched_schedule(interrupt_frame_t *current_frame) {
                 /* Default action for termination signals */
                 if (proc->sig_actions[sig].sa_handler == SIG_DFL) {
                     if (sig == SIGINT || sig == SIGKILL || sig == SIGTERM || sig == SIGSEGV) {
-                        proc->sig_pending &= ~(1U << sig);
-                        klog_printf("[SIGNAL] Process PID %llu killed by signal %d via scheduler\n",
-                                      proc->pid, sig);
+                        g_current_thread->sig_pending &= ~(1U << sig);
                         sys_exit(128 + sig);
                     }
                 }
@@ -446,6 +473,9 @@ thread_t *thread_create_user(void (*entry_point)(), vmm_pagemap_t *pagemap, stru
     t->rsp = frame;
     t->fs_base = 0;
 
+    t->all_next = g_thread_list_head;
+    g_thread_list_head = t;
+
     queue_push_unlocked(t);
     spinlock_irqrestore(&s_sched_lock, flags);
 
@@ -473,4 +503,124 @@ void sched_account_cpu_time(struct process *proc, bool was_usermode) {
         }
     }
     proc->last_account_ns = now;
+}
+
+int64_t futex_wake(uint32_t *uaddr, int max_wake) {
+    int woken = 0;
+    uint64_t flags = spinlock_irqsave(&s_sched_lock);
+    thread_t **curr = &s_futex_queue_head;
+
+    while (*curr && woken < max_wake) {
+        thread_t *t = *curr;
+        if (t->futex_addr == uaddr && t->pagemap == g_current_thread->pagemap) {
+            klog_printf("[FUTEX] WAKE tid=%llu addr=%p\n", t->tid, uaddr);
+            *curr = t->futex_next;
+            t->futex_next = NULL;
+            t->futex_addr = NULL;
+            t->state = THREAD_READY;
+            queue_push_unlocked(t);
+            woken++;
+        } else {
+            curr = &(*curr)->futex_next;
+        }
+    }
+
+    spinlock_irqrestore(&s_sched_lock, flags);
+    return woken;
+}
+
+int64_t sys_futex(uint32_t *uaddr, int futex_op, uint32_t val,
+                  const void *timeout, uint32_t *uaddr2, uint32_t val3) {
+    (void)timeout; (void)uaddr2; (void)val3;
+    if (!uaddr || !validate_user_buffer(uaddr, sizeof(uint32_t))) {
+        return -EFAULT;
+    }
+
+    int op = futex_op & ~FUTEX_PRIVATE_FLAG;
+
+    if (op == FUTEX_WAIT) {
+        uint64_t flags = spinlock_irqsave(&s_sched_lock);
+        if (*uaddr != val) {
+            spinlock_irqrestore(&s_sched_lock, flags);
+            return -EAGAIN;
+        }
+        g_current_thread->futex_addr = uaddr;
+        g_current_thread->state = THREAD_BLOCKED;
+        g_current_thread->futex_next = s_futex_queue_head;
+        s_futex_queue_head = g_current_thread;
+        spinlock_irqrestore(&s_sched_lock, flags);
+
+        sched_yield();
+        return 0;
+    }
+
+    if (op == FUTEX_WAKE) {
+        return futex_wake(uaddr, (int)val);
+    }
+
+    return -ENOSYS;
+}
+
+/* Terminates every thread in proc EXCEPT caller. Caller is still alive. */
+void sched_kill_other_threads(process_t *proc, thread_t *caller) {
+    uint64_t flags = spinlock_irqsave(&s_sched_lock);
+
+    thread_t *t = g_thread_list_head;
+    while (t != NULL) {
+        thread_t *next = t->all_next;
+        if (t->process == proc && t != caller && t->state != THREAD_DEAD) {
+            /* Remove from ready queue if present */
+            thread_t **rq = &ready_queue_head;
+            thread_t *prev = NULL;
+            while (*rq) {
+                if (*rq == t) {
+                    *rq = t->next;
+                    if (ready_queue_tail == t) {
+                        ready_queue_tail = prev;
+                    }
+                    t->next = NULL;
+                    break;
+                }
+                prev = *rq;
+                rq = &(*rq)->next;
+            }
+
+            /* Remove from sleep, futex, and wait queues */
+            thread_t **sp = &s_sleep_queue_head;
+            while (*sp) {
+                if (*sp == t) { *sp = t->sleep_next; t->sleep_next = NULL; break; }
+                sp = &(*sp)->sleep_next;
+            }
+            thread_t **fp = &s_futex_queue_head;
+            while (*fp) {
+                if (*fp == t) { *fp = t->futex_next; t->futex_next = NULL; break; }
+                fp = &(*fp)->futex_next;
+            }
+            thread_t **wp = &s_wait_queue_head;
+            while (*wp) {
+                if (*wp == t) { *wp = t->wait_next; t->wait_next = NULL; break; }
+                wp = &(*wp)->wait_next;
+            }
+
+            /* Unlink from g_thread_list_head */
+            thread_t **ap = &g_thread_list_head;
+            while (*ap) {
+                if (*ap == t) { *ap = t->all_next; t->all_next = NULL; break; }
+                ap = &(*ap)->all_next;
+            }
+
+            t->futex_addr = NULL;
+            t->clear_child_tid = NULL; /* Don't write into the new address space */
+            t->state = THREAD_DEAD;
+            t->zombie_next = s_dead_threads_head;
+            s_dead_threads_head = t;
+
+            if (proc->thread_count > 1) {
+                proc->thread_count--;
+            }
+        }
+        t = next;
+    }
+
+    spinlock_irqrestore(&s_sched_lock, flags);
 }

@@ -227,9 +227,8 @@ static int64_t sys_recvfrom_internal(socket_t *sock, void *buf, size_t len, int 
             return -EAGAIN;
         }
 
-        if (g_current_thread && g_current_thread->process) {
-            process_t *p = g_current_thread->process;
-            if (p->sig_pending & ~p->sig_blocked) {
+        if (g_current_thread) {
+            if (g_current_thread->sig_pending & ~g_current_thread->sig_blocked) {
                 return -EINTR;
             }
         }

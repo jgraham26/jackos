@@ -72,7 +72,6 @@ void klog_puts(const char *str) {
 
 void klog_putchar(char c) {
     /* Mirror single character to serial console */
-    char s[2] = { c, '\0' };
     write_serial(c);
 
     uint64_t flags = spinlock_irqsave(&s_klog_lock);

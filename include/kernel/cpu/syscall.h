@@ -49,6 +49,7 @@
 #define SYS_SOCKETPAIR 53
 #define SYS_SETSOCKOPT 54
 #define SYS_GETSOCKOPT 55
+#define SYS_CLONE 56
 #define SYS_FORK 57
 #define SYS_VFORK   58
 #define SYS_EXECVE 59
@@ -99,6 +100,8 @@
 #define SYS_UMOUNT2 166
 #define SYS_REBOOT 169
 #define SYS_GETTID   186
+#define SYS_TKILL 200
+#define SYS_FUTEX 202
 #define SYS_EPOLL_CREATE  213
 #define SYS_GETDENTS64  217
 #define SYS_SET_TID_ADDRESS 218
@@ -107,6 +110,7 @@
 #define SYS_EXIT_GROUP   231
 #define SYS_EPOLL_WAIT    232
 #define SYS_EPOLL_CTL     233
+#define SYS_TGKILL  234
 #define SYS_MKDIRAT    258
 #define SYS_NEWFSTATAT  262
 #define SYS_UNLINKAT   263
@@ -300,3 +304,17 @@ typedef struct {
 typedef struct {
     uint64_t fds_bits[FD_SETSIZE / 64];
 } linux_fd_set_t;
+
+#define CLONE_VM             0x00000100
+#define CLONE_FS             0x00000200
+#define CLONE_FILES          0x00000400
+#define CLONE_SIGHAND        0x00000800
+#define CLONE_THREAD         0x00010000
+#define CLONE_SETTLS         0x00080000
+#define CLONE_PARENT_SETTID  0x00100000
+#define CLONE_CHILD_CLEARTID 0x00200000
+#define CLONE_CHILD_SETTID   0x01000000
+
+#define FUTEX_WAIT         0
+#define FUTEX_WAKE         1
+#define FUTEX_PRIVATE_FLAG 128

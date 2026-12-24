@@ -26,6 +26,7 @@ typedef struct process {
     uint64_t pgid;
     proc_state_t state;
     int exit_status;
+    uint64_t thread_count;
 
     vmm_pagemap_t *pagemap;
     uintptr_t heap_start;
@@ -48,8 +49,6 @@ typedef struct process {
     struct process *next;
 
     struct sigaction sig_actions[NSIG];
-    uint32_t         sig_pending;
-    uint32_t         sig_blocked;
 
     char comm[32];
     char cmdline[256];
@@ -105,5 +104,7 @@ int64_t sys_exit(int status);
 int64_t sys_execve(const char *path, char *const argv[], char *const envp[], syscall_saved_regs_t *regs);
 int64_t sys_getrusage(int who, void *rusage);
 void proc_signal_pgrp(int32_t pgid, int sig);
+int64_t sys_exit_group(int status);
+int64_t sys_clone(uint64_t flags, void *child_stack, int *parent_tidptr, int *child_tidptr, uint64_t tls, syscall_saved_regs_t *regs);
 
 #define USER_STACK_MAX_SIZE (8 * 1024 * 1024)

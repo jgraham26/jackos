@@ -136,7 +136,7 @@ static int64_t dev_mouse_read(vfs_file_t *file, void *buf, size_t count) {
                 return -EAGAIN;
             }
 
-            if (g_current_thread && g_current_thread->process && (g_current_thread->process->sig_pending & ~g_current_thread->process->sig_blocked)) {
+            if (g_current_thread && g_current_thread->process && (g_current_thread->sig_pending & ~g_current_thread->sig_blocked)) {
                 return -EINTR;
             }
             sched_yield();

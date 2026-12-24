@@ -4,6 +4,8 @@
 #include "sched/spinlock.h"
 #include "mem/kheap.h"
 #include "mem/pmm.h"
+#include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdbool.h>
@@ -26,6 +28,8 @@ typedef enum {
     PROC_NODE_PID_STATUS,
     PROC_NODE_PID_CMDLINE,
     PROC_NODE_PID_CWD,
+    PROC_NODE_LOADAVG,
+    PROC_NODE_PID_STATM,
 } procfs_node_type_t;
 
 typedef struct {
@@ -111,11 +115,15 @@ static int64_t procfs_file_read(vfs_file_t *file, void *buf, size_t count) {
             uint64_t avail_kb = free_kb;
 
             len = (size_t)snprintf(tmp, sizeof(tmp),
-                "MemTotal:       %8llu kB\n"
+            "MemTotal:       %8llu kB\n"
                 "MemFree:        %8llu kB\n"
                 "MemAvailable:   %8llu kB\n"
                 "Buffers:               0 kB\n"
-                "Cached:                0 kB\n",
+                "Cached:                0 kB\n"
+                "SwapTotal:             0 kB\n"
+                "SwapFree:              0 kB\n"
+                "Shmem:                 0 kB\n"
+                "SReclaimable:          0 kB\n",
                 total_kb, free_kb, avail_kb);
             break;
         }
@@ -138,11 +146,16 @@ static int64_t procfs_file_read(vfs_file_t *file, void *buf, size_t count) {
             char state_ch = (p->state == PROC_ZOMBIE) ? 'Z' : 'R';
             uint64_t ppid = p->parent ? p->parent->pid : 0;
             uint64_t pgid = p->pgid;
+            uint64_t utime_j = 0;
+            uint64_t stime_j = 0;
+            uint64_t vsize_bytes = 1024 * 1024;
+            uint64_t rss_pages = 256;
             const char *comm = (p->comm[0] != '\0') ? p->comm : "jackos";
             /* Standard 52-field Linux /proc/[pid]/stat layout expected by BusyBox ps/top */
             len = (size_t)snprintf(tmp, sizeof(tmp),
-                "%llu (%s) %c %llu %llu %llu 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 0 4096 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
-                p->pid, comm, state_ch, ppid, pgid, pgid);
+                "%llu (%s) %c %llu %llu %llu 0 -1 4194304 0 0 0 0 %llu %llu 0 0 20 0 1 0 0 %llu %llu 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+                p->pid, comm, state_ch, ppid, pgid, pgid,
+                utime_j, stime_j, vsize_bytes, rss_pages);
             spinlock_irqrestore(&s_sched_lock, flags);
             break;
         }
@@ -164,6 +177,7 @@ static int64_t procfs_file_read(vfs_file_t *file, void *buf, size_t count) {
                 "PPid:\t%llu\n"
                 "Uid:\t0\t0\t0\t0\n"
                 "Gid:\t0\t0\t0\t0\n"
+                "VmSize:\t    1024 kB\n"
                 "VmRSS:\t    1024 kB\n",
                 comm, state_str, p->pid, p->pid, ppid);
             spinlock_irqrestore(&s_sched_lock, flags);
@@ -221,6 +235,38 @@ static int64_t procfs_file_read(vfs_file_t *file, void *buf, size_t count) {
                 "nodev\tdevfs\n");
             break;
         }
+        case PROC_NODE_LOADAVG: {
+            uint64_t running = 0;
+            uint64_t total = 0;
+            uint64_t last_pid = 0;
+        
+            uint64_t flags = spinlock_irqsave(&s_sched_lock);
+            for (process_t *p = g_process_list_head; p != NULL; p = p->global_next) {
+                total++;
+                if (p->state == PROC_ACTIVE) running++;
+                if (p->pid > last_pid) last_pid = p->pid;
+            }
+            spinlock_irqrestore(&s_sched_lock, flags);
+        
+            len = (size_t)snprintf(tmp, sizeof(tmp),
+                "0.00 0.00 0.00 %llu/%llu %llu\n", running, total, last_pid);
+            break;
+        }
+        case PROC_NODE_PID_STATM: {
+            uint64_t flags = spinlock_irqsave(&s_sched_lock);
+            process_t *p = find_process_by_pid_unlocked(priv->pid);
+            if (!p) {
+                spinlock_irqrestore(&s_sched_lock, flags);
+                return -ENOENT;
+            }
+            /* size resident shared text lib data dt (in 4KB pages) */
+            uint64_t size_pages = 256;
+            uint64_t res_pages  = 256;
+            len = (size_t)snprintf(tmp, sizeof(tmp),
+                "%llu %llu 0 0 0 0 0\n", size_pages, res_pages);
+            spinlock_irqrestore(&s_sched_lock, flags);
+            break;
+        }
         default:
             return -EINVAL;
     }
@@ -272,7 +318,8 @@ static vfs_node_t *procfs_pid_lookup(vfs_node_t *dir, const char *name) {
         return procfs_alloc_node("cmdline", VFS_FILE, base_ino + 3, PROC_NODE_PID_CMDLINE, pid, &s_procfs_file_ops);
     if (strcmp(name, "cwd") == 0)
         return procfs_alloc_node("cwd", VFS_SYMLINK, base_ino + 4, PROC_NODE_PID_CWD, pid, &s_procfs_symlink_ops);
-
+    if (strcmp(name, "statm") == 0)
+        return procfs_alloc_node("statm", VFS_FILE, base_ino + 5, PROC_NODE_PID_STATM, pid, &s_procfs_file_ops);
     return NULL;
 }
 
@@ -288,9 +335,10 @@ static int procfs_pid_readdir(vfs_node_t *dir, uint64_t index, struct vfs_dirent
         { "status",  VFS_FILE,      2 },
         { "cmdline", VFS_FILE,      3 },
         { "cwd",     VFS_SYMLINK,   4 },
+        { "statm",   VFS_FILE,      5 },
     };
 
-    if (index >= 6) return -ENOENT;
+    if (index >= 7) return -ENOENT;
     strncpy(out->name, entries[index].name, sizeof(out->name) - 1);
     out->name[sizeof(out->name) - 1] = '\0';
     out->type  = entries[index].type;
@@ -315,6 +363,8 @@ static vfs_node_t *procfs_root_lookup(vfs_node_t *dir, const char *name) {
         return procfs_alloc_node("stat", VFS_FILE, 6, PROC_NODE_STAT, 0, &s_procfs_file_ops);
     if (strcmp(name, "filesystems") == 0)
         return procfs_alloc_node("filesystems", VFS_FILE, 7, PROC_NODE_FILESYSTEMS, 0, &s_procfs_file_ops);
+    if (strcmp(name, "loadavg") == 0)
+        return procfs_alloc_node("loadavg", VFS_FILE, 8, PROC_NODE_LOADAVG, 0, &s_procfs_file_ops);
 
     uint64_t pid = 0;
     if (parse_pid_str(name, &pid) && pid > 0) {
@@ -342,9 +392,10 @@ static int procfs_root_readdir(vfs_node_t *dir, uint64_t index, struct vfs_diren
         { "mounts",      VFS_FILE,      5 },
         { "stat",        VFS_FILE,      6 },
         { "filesystems", VFS_FILE,      7 },
+        { "loadavg",     VFS_FILE,      8 },
     };
 
-    if (index < 8) {
+    if (index < 9) {
         strncpy(out->name, static_entries[index].name, sizeof(out->name) - 1);
         out->name[sizeof(out->name) - 1] = '\0';
         out->type  = static_entries[index].type;
@@ -352,7 +403,7 @@ static int procfs_root_readdir(vfs_node_t *dir, uint64_t index, struct vfs_diren
         return 0;
     }
 
-    uint64_t target_idx = index - 8;
+    uint64_t target_idx = index - 9;
     uint64_t flags = spinlock_irqsave(&s_sched_lock);
     process_t *curr = g_process_list_head;
     uint64_t i = 0;

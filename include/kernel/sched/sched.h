@@ -40,6 +40,15 @@ typedef struct thread {
 
     struct thread *wait_next;
     int64_t wait_pid;      /* Target child PID, or -1 for any child */
+
+    // futex wait queue
+    void          *futex_addr;
+    struct thread *futex_next;
+
+    struct thread *all_next;
+
+    uint32_t sig_pending;
+    uint32_t sig_blocked;
 } thread_t;
 
 void sched_init(void);
@@ -51,7 +60,13 @@ void thread_exit(void);
 void sched_wake_waiters_unlocked(struct process *parent, uint64_t child_pid);
 void queue_push_unlocked(thread_t *t);
 void sched_account_cpu_time(struct process *proc, bool was_usermode);
+void sched_unblock_thread(thread_t *t);
+int64_t futex_wake(uint32_t *uaddr, int max_wake);
+int64_t sys_futex(uint32_t *uaddr, int futex_op, uint32_t val, const void *timeout, uint32_t *uaddr2, uint32_t val3);
+void sched_kill_other_threads(struct process *proc, thread_t *caller);
 
 extern thread_t* g_current_thread;
 extern thread_t *s_wait_queue_head;
 extern thread_t *s_sleep_queue_head;
+extern thread_t *g_thread_list_head;
+extern thread_t *s_futex_queue_head;

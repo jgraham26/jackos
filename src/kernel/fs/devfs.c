@@ -195,8 +195,7 @@ static int64_t dev_console_read(vfs_file_t *file, void *buf, size_t count) {
         if (is_console) {
             if (file && (file->flags & O_NONBLOCK)) return -EAGAIN;
             while (s_kb_mode == K_RAW || s_kb_mode == K_MEDIUMRAW || terminal_get_graphics_mode()) {
-                if (g_current_thread && g_current_thread->process &&
-                    (g_current_thread->process->sig_pending & ~g_current_thread->process->sig_blocked)) {
+                if (g_current_thread && (g_current_thread->sig_pending & ~g_current_thread->sig_blocked)) {
                     return -EINTR;
                 }
                 sched_yield();
@@ -207,8 +206,7 @@ static int64_t dev_console_read(vfs_file_t *file, void *buf, size_t count) {
                 if (sc == -1) {
                     if (read_bytes > 0) break;
                     if (file && (file->flags & O_NONBLOCK)) return -EAGAIN;
-                    if (g_current_thread && g_current_thread->process &&
-                        (g_current_thread->process->sig_pending & ~g_current_thread->process->sig_blocked)) {
+                    if (g_current_thread && (g_current_thread->sig_pending & ~g_current_thread->sig_blocked)) {
                         return -EINTR;
                     }
                     sched_yield();
@@ -225,8 +223,7 @@ static int64_t dev_console_read(vfs_file_t *file, void *buf, size_t count) {
         if (ch == -1) {
             if (!icanon && read_bytes > 0) break;
             if (file && (file->flags & O_NONBLOCK)) return -EAGAIN;
-            if (g_current_thread && g_current_thread->process &&
-                (g_current_thread->process->sig_pending & ~g_current_thread->process->sig_blocked)) {
+            if (g_current_thread && (g_current_thread->sig_pending & ~g_current_thread->sig_blocked)) {
                 return (read_bytes > 0) ? (int64_t)read_bytes : -EINTR;
             }
             sched_yield();

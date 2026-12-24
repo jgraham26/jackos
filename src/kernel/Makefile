@@ -9,7 +9,7 @@ TARGET    := ../../build/kernel.bin
 CFLAGS  := -ffreestanding -O2 -Wall -Wextra -mno-red-zone -mcmodel=kernel \
            -fno-pie -fno-pic -fno-stack-protector -fno-omit-frame-pointer \
            -mno-omit-leaf-frame-pointer -I../../include/libk -I../../include/kernel \
-           -MMD -MP
+           -MMD -MP -g
 ASFLAGS := -f elf64
 LIBGCC  := $(shell $(CC) $(CFLAGS) -print-libgcc-file-name)
 LDFLAGS := -n -T linker.ld -nostdlib -z max-page-size=0x1000 \

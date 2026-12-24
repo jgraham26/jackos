@@ -6,6 +6,7 @@
 
 struct syscall_saved_regs;
 struct process;
+struct thread;
 
 #define SIG_BLOCK     0     /* Add set to current blocked mask */
 #define SIG_UNBLOCK   1     /* Remove set from current blocked mask */
@@ -54,6 +55,7 @@ struct sigaction {
 typedef int32_t pid_t;
 
 int kernel_send_signal(struct process *proc, int signum);
+int kernel_send_signal_to_thread(struct thread *t, int signum);
 void handle_pending_signals(struct syscall_saved_regs *regs, int64_t *sys_ret_rax);
 
 #endif

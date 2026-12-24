@@ -17,6 +17,7 @@
 #define LAPIC_TIMER_INITCNT   0x0380
 #define LAPIC_TIMER_CURRCNT   0x0390
 #define LAPIC_TIMER_DIV       0x03E0
+#define LAPIC_ICR_PENDING  (1U << 12)
 
 #define LAPIC_SVR_ENABLE      0x0100   /* Bit 8 enables software APIC */
 #define APIC_SPURIOUS_IRQ     0xFF     /* Conventional vector for spurious interrupt */
@@ -27,6 +28,8 @@
 
 #define APIC_TIMER_DIV_16        0x03   // Divide configuration: divide by 16
 #define APIC_TIMER_INT_VECTOR    0x20   // Vector in IDT for timer ticks
+
+#define MAX_CPUS 64
 
 void apic_init(void);
 void apic_eoi(void);
@@ -82,6 +85,13 @@ struct madt_iso {
     uint8_t  irq_source;    /* ISA IRQ */
     uint32_t gsi;           /* Global System Interrupt */
     uint16_t flags;         /* MPS INTI flags (polarity, trigger mode) */
+} __attribute__((packed));
+
+struct madt_lapic {
+    struct madt_entry_header header;
+    uint8_t  processor_id;
+    uint8_t  apic_id;
+    uint32_t flags;
 } __attribute__((packed));
 
 void ioapic_route_irq(uint8_t irq, uint8_t vector, uint8_t dest_apic_id);

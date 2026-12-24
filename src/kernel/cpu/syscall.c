@@ -128,6 +128,13 @@ typedef int64_t (*syscall_fn_t)(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
         return (int64_t)name((t1)a1, (t2)a2, (t3)a3, regs); \
     }
 
+#define DEFINE_SYSCALL_REGS5(name, t1, t2, t3, t4, t5) \
+    static int64_t wrap_##name(uint64_t a1, uint64_t a2, uint64_t a3, \
+                               uint64_t a4, uint64_t a5, uint64_t a6, \
+                               syscall_saved_regs_t *regs) { \
+        (void)a6; \
+        return (int64_t)name((t1)a1, (t2)a2, (t3)a3, (t4)a4, (t5)a5, regs); \
+    }
 
 static int copy_user_string(const char *u_str, char *k_buf, size_t max_len) {
     if (!u_str || !validate_user_buffer((void *)u_str, 1)) {
@@ -700,7 +707,7 @@ int64_t sys_rt_sigreturn(syscall_saved_regs_t *regs) {
     regs->rflags = (regs->rflags | 0x202ULL) & ~0x3000ULL;
 
     if (g_current_thread && g_current_thread->process) {
-        g_current_thread->process->sig_blocked = saved_mask;
+        g_current_thread->sig_blocked = saved_mask;
     }
 
     return (int64_t)orig_rax;
@@ -958,11 +965,9 @@ int64_t sys_rt_sigprocmask(int how, const uint64_t *set, uint64_t *oldset, size_
         return -EINVAL;
     }
 
-    process_t *proc = g_current_thread->process;
-
     /* Convert internal 1-indexed mask back to Linux 0-indexed ABI */
     if (oldset) {
-        *oldset = (uint64_t)(proc->sig_blocked >> 1);
+        *oldset = (uint64_t)(g_current_thread->sig_blocked >> 1);
     }
 
     if (!set) {
@@ -977,13 +982,13 @@ int64_t sys_rt_sigprocmask(int how, const uint64_t *set, uint64_t *oldset, size_
 
     switch (how) {
         case SIG_BLOCK:
-            proc->sig_blocked |= new_mask;
+            g_current_thread->sig_blocked |= new_mask;
             break;
         case SIG_UNBLOCK:
-            proc->sig_blocked &= ~new_mask;
+            g_current_thread->sig_blocked &= ~new_mask;
             break;
         case SIG_SETMASK:
-            proc->sig_blocked = new_mask;
+            g_current_thread->sig_blocked = new_mask;
             break;
         default:
             return -EINVAL;
@@ -1596,7 +1601,7 @@ static int64_t do_poll(struct linux_pollfd *fds, uint64_t nfds, int timeout_ms) 
             return 0;
         }
 
-        if (proc->sig_pending & ~proc->sig_blocked) {
+        if (g_current_thread->sig_pending & ~g_current_thread->sig_blocked) {
             return -EINTR;
         }
 
@@ -1882,9 +1887,8 @@ int64_t sys_nanosleep(const struct linux_timeval* ts, struct linux_timeval* unus
     uint32_t ms = (uint32_t)(ts->tv_sec * 1000 + ts->tv_usec / 1000000L);
     sleep_ms(ms);
 
-    if (g_current_thread && g_current_thread->process) {
-        process_t *proc = g_current_thread->process;
-        if (proc->sig_pending & ~proc->sig_blocked) {
+    if (g_current_thread) {
+        if (g_current_thread->sig_pending & ~g_current_thread->sig_blocked) {
             return -EINTR;
         }
     }
@@ -1998,8 +2002,7 @@ int64_t sys_syslog(int type, char *bufp, int len) {
                 return -EFAULT;
             }
             while (klog_size_unread() == 0) {
-                if (g_current_thread->process->sig_pending &
-                    ~g_current_thread->process->sig_blocked) {
+                if (g_current_thread->sig_pending & ~g_current_thread->sig_blocked) {
                     return -EINTR;
                 }
                 sched_yield();
@@ -2536,7 +2539,7 @@ int64_t sys_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int 
             return 0;
         }
 
-        if (proc->sig_pending & ~proc->sig_blocked) {
+        if (g_current_thread->sig_pending & ~g_current_thread->sig_blocked) {
             return -EINTR;
         }
 
@@ -2664,22 +2667,20 @@ int64_t sys_rt_sigsuspend(const uint64_t *mask, size_t sigsetsize) {
         return -EFAULT;
     }
 
-    process_t *proc = g_current_thread->process;
-
     /* Save old internal 1-indexed mask and apply temporary mask */
-    uint32_t old_mask = proc->sig_blocked;
+    uint32_t old_mask = g_current_thread->sig_blocked;
     uint32_t new_mask = (uint32_t)((*mask) << 1);
     new_mask &= ~((1U << SIGKILL) | (1U << SIGSTOP));
-    proc->sig_blocked = new_mask;
+    g_current_thread->sig_blocked = new_mask;
 
     /* Sleep until an unmasked signal arrives */
-    while ((proc->sig_pending & ~proc->sig_blocked) == 0) {
+    while ((g_current_thread->sig_pending & ~g_current_thread->sig_blocked) == 0) {
         sti();
         sched_yield();
     }
 
     /* Restore original mask before returning -EINTR */
-    proc->sig_blocked = old_mask;
+    g_current_thread->sig_blocked = old_mask;
     return -EINTR;
 }
 
@@ -2737,7 +2738,7 @@ int64_t sys_select(int nfds, linux_fd_set_t *readfds, linux_fd_set_t *writefds,
         }
     }
 
-    int64_t res = do_poll(pfds, (uint64_t)count, timeout_ms);
+    do_poll(pfds, (uint64_t)count, timeout_ms);
 
     fd_zero(readfds);
     fd_zero(writefds);
@@ -2788,21 +2789,56 @@ int64_t sys_setresgid(uint32_t rgid, uint32_t egid, uint32_t sgid) {
     return 0;
 }
 
-int64_t sys_tkill(int tid, int sig) {
-    if (sig < 0 || sig >= NSIG) return -EINVAL;
-
-    process_t *p = NULL;
-    for (process_t *curr = g_process_list_head; curr; curr = curr->global_next) {
-        if ((int)curr->pid == tid) {
-            p = curr;
+static thread_t *find_thread_by_tid(int tid) {
+    if (tid <= 0) return NULL;
+    uint64_t flags = spinlock_irqsave(&s_sched_lock);
+    thread_t *found = NULL;
+    for (thread_t *t = g_thread_list_head; t; t = t->all_next) {
+        if ((int)t->tid == tid && t->state != THREAD_DEAD) {
+            found = t;
             break;
         }
     }
-    if (!p) return -ESRCH;
-    if (sig > 0) {
-        kernel_send_signal(p, sig);
+
+    spinlock_irqrestore(&s_sched_lock, flags);
+    return found;
+}
+
+int64_t sys_tkill(int tid, int sig) {
+    if (sig < 0 || sig >= NSIG) return -EINVAL;
+
+    thread_t *t = find_thread_by_tid(tid);
+    if (!t || !t->process || t->process->state == PROC_ZOMBIE) {
+        return -ESRCH;
     }
-    return 0;
+
+    if (sig == 0) {
+        return 0;
+    }
+
+    return kernel_send_signal_to_thread(t, sig);    
+}
+
+int64_t sys_tgkill(int tgid, int tid, int sig) {
+    if (tgid <= 0 || tid <= 0 || sig < 0 || sig >= NSIG) {
+        return -EINVAL;
+    }
+
+    thread_t *t = find_thread_by_tid(tid);
+    if (!t || !t->process || t->process->state == PROC_ZOMBIE) {
+        return -ESRCH;
+    }
+
+    /* POSIX/Linux: tgid must match the thread's process PID */
+    if ((int)t->process->pid != tgid) {
+        return -ESRCH;
+    }
+
+    if (sig == 0) {
+        return 0;
+    }
+
+    return kernel_send_signal_to_thread(t, sig);
 }
 
 
@@ -2890,6 +2926,7 @@ DEFINE_SYSCALL3(sys_mprotect, void*, size_t, int)
 DEFINE_SYSCALL_REGS0(sys_fork)
 DEFINE_SYSCALL_REGS3(sys_execve,   const char *, char *const *, char *const *)
 DEFINE_SYSCALL1(sys_exit,          int)
+DEFINE_SYSCALL1(sys_exit_group, int)
 DEFINE_SYSCALL4(sys_wait4,         int64_t, int *, int, void *)
 DEFINE_SYSCALL2(sys_kill,          int64_t, int)
 DEFINE_SYSCALL4(sys_rt_sigaction,  int, const struct sigaction *, struct sigaction *, size_t)
@@ -2927,6 +2964,11 @@ DEFINE_SYSCALL2(sys_rt_sigsuspend, const uint64_t *, size_t)
 DEFINE_SYSCALL1(sys_getsid, int64_t)
 DEFINE_SYSCALL3(sys_setresuid, uint32_t, uint32_t, uint32_t)
 DEFINE_SYSCALL3(sys_setresgid, uint32_t, uint32_t, uint32_t)
+DEFINE_SYSCALL6(sys_futex, uint32_t *, int, uint32_t, const void *, uint32_t *, uint32_t)
+DEFINE_SYSCALL_REGS5(sys_clone, uint64_t, void *, int *, int *, uint64_t)
+DEFINE_SYSCALL0(sys_gettid)
+DEFINE_SYSCALL2(sys_tkill, int, pid_t)
+DEFINE_SYSCALL3(sys_tgkill, int, int, int)
 
 static const syscall_fn_t s_syscall_table[SYSCALL_MAX] = {
     [SYS_READ]            = wrap_sys_read,
@@ -3026,7 +3068,7 @@ static const syscall_fn_t s_syscall_table[SYSCALL_MAX] = {
     [SYS_SET_TID_ADDRESS] = wrap_sys_set_tid_address,
     [SYS_CLOCK_GETTIME]   = wrap_sys_clock_gettime,
     [SYS_CLOCK_GETRES]    = wrap_sys_clock_getres,
-    [SYS_EXIT_GROUP]      = wrap_sys_exit,
+    [SYS_EXIT_GROUP]      = wrap_sys_exit_group,
     [SYS_EPOLL_WAIT]      = wrap_sys_epoll_wait,
     [SYS_EPOLL_CTL]       = wrap_sys_epoll_ctl,
     [SYS_MKDIRAT]         = wrap_sys_mkdirat,
@@ -3042,6 +3084,11 @@ static const syscall_fn_t s_syscall_table[SYSCALL_MAX] = {
     [SYS_DUP3]            = wrap_sys_dup3,
     [SYS_PIPE2]           = wrap_sys_pipe2,
     [SYS_PRLIMIT64]       = wrap_sys_prlimit64,
+    [SYS_CLONE]           = wrap_sys_clone,
+    [SYS_FUTEX]           = wrap_sys_futex,
+    [SYS_GETTID]          = wrap_sys_gettid,
+    [SYS_TKILL]           = wrap_sys_tkill,
+    [SYS_TGKILL]          = wrap_sys_tgkill,
 };
 
 int64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, syscall_saved_regs_t *regs) {

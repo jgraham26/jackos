@@ -426,7 +426,7 @@ int64_t unix_socket_accept(vfs_file_t *file, void *addr, uint64_t *addrlen,
             return -EAGAIN;
         }
         if (g_current_thread && g_current_thread->process &&
-            (g_current_thread->process->sig_pending & ~g_current_thread->process->sig_blocked)) {
+            (g_current_thread->sig_pending & ~g_current_thread->sig_blocked)) {
             return -EINTR;
         }
         sched_yield();
@@ -472,8 +472,8 @@ int64_t unix_socket_sendto(vfs_file_t *file, const void *buf, size_t len, int fl
         if (file->flags & O_NONBLOCK) {
             return -EAGAIN;
         }
-        if (g_current_thread && g_current_thread->process &&
-            (g_current_thread->process->sig_pending & ~g_current_thread->process->sig_blocked)) {
+        if (g_current_thread &&
+            (g_current_thread->sig_pending & ~g_current_thread->sig_blocked)) {
             return -EINTR;
         }
         sched_yield();
@@ -518,8 +518,7 @@ int64_t unix_socket_recvfrom(vfs_file_t *file, void *buf, size_t len, int flags,
         if (file->flags & O_NONBLOCK) {
             return -EAGAIN;
         }
-        if (g_current_thread && g_current_thread->process &&
-            (g_current_thread->process->sig_pending & ~g_current_thread->process->sig_blocked)) {
+        if (g_current_thread && (g_current_thread->sig_pending & ~g_current_thread->sig_blocked)) {
             return -EINTR;
         }
         sched_yield();

@@ -17,6 +17,11 @@
 
 static uintptr_t s_lapic_virt = 0;
 
+uint8_t  g_cpu_apic_ids[MAX_CPUS];
+uint32_t g_cpu_count = 0;
+static uint32_t s_ticks_per_ms = 0;
+
+
 /* Ensure an MMIO or ACPI page is mapped into kernel_pagemap at its offset */
 static void ensure_range_mapped(uintptr_t phys_addr, size_t length, uint64_t extra_flags) {
     if (length == 0) return;
@@ -76,6 +81,54 @@ struct acpi_madt {
     uint32_t flags;
 } __attribute__((packed));
 
+uint8_t apic_get_id() {
+    return (uint8_t)(apic_read(LAPIC_ID_REG) >> 24);
+}
+
+static void apic_wait_icr() {
+    while (apic_read(LAPIC_ICR_LOW) & LAPIC_ICR_PENDING) {
+        __asm__ volatile("pause");
+    }
+}
+
+void apic_send_ipi(uint8_t dest_apic_id, uint32_t icr_low) {
+    apic_wait_icr();
+    apic_write(LAPIC_ICR_HIGH, ((uint32_t)dest_apic_id) << 24);
+    apic_write(LAPIC_ICR_LOW, icr_low);
+    apic_wait_icr();
+}
+
+void apic_send_init_sipi(uint8_t dest_apic_id, uint8_t trampoline_page) {
+    /* 1. INIT IPI (Level Assert = bit 14, Delivery Mode = INIT (5) << 8) */
+    apic_send_ipi(dest_apic_id, 0x00004500);
+    pit_delay_ms(10);
+
+    /* 2. First SIPI (Delivery Mode = Start-Up (6) << 8 | page vector) */
+    apic_send_ipi(dest_apic_id, 0x00004600 | trampoline_page);
+    pit_delay_ms(1);
+
+    /* 3. Second SIPI */
+    apic_send_ipi(dest_apic_id, 0x00004600 | trampoline_page);
+}
+
+void apic_init_ap(uint32_t target_hz) {
+    uint64_t msr = rdmsr(IA32_APIC_BASE_MSR);
+    wrmsr(IA32_APIC_BASE_MSR, msr | IA32_APIC_BASE_MSR_ENABLE);
+
+    apic_write(LAPIC_TPR_REG, 0);
+    apic_write(LAPIC_LVT_TIMER, 0x10000);
+    apic_write(LAPIC_LVT_LINT0, 0x10000);
+    apic_write(LAPIC_LVT_LINT1, 0x10000);
+    apic_write(LAPIC_LVT_ERROR, 0x10000);
+    apic_write(LAPIC_SVR_REG, LAPIC_SVR_ENABLE | APIC_SPURIOUS_IRQ);
+
+    /* Reuse s_ticks_per_ms calibrated by the BSP */
+    uint32_t ticks_per_quantum = (s_ticks_per_ms * 1000) / target_hz;
+    apic_write(LAPIC_TIMER_DIV, APIC_TIMER_DIV_16);
+    apic_write(LAPIC_LVT_TIMER, APIC_TIMER_MODE_PERIODIC | APIC_TIMER_INT_VECTOR);
+    apic_write(LAPIC_TIMER_INITCNT, ticks_per_quantum);
+}
+
 static void ioapic_parse_madt(struct acpi_madt *madt) {
     if (!madt) return;
 
@@ -101,6 +154,13 @@ static void ioapic_parse_madt(struct acpi_madt *madt) {
         } else if (entry->type == MADT_ENTRY_INT_SOURCE_OVERRIDE) {
             if (s_iso_count < MAX_ISO_ENTRIES) {
                 s_iso_entries[s_iso_count++] = *(struct madt_iso *)entry;
+            }
+        } else if (entry->type == MADT_ENTRY_LOCAL_APIC) {
+            struct madt_lapic *lapic = (struct madt_lapic*)entry;
+            if ((lapic->flags & 0x01) || (lapic->flags & 0x02)) {
+                if (g_cpu_count < MAX_CPUS) {
+                    g_cpu_apic_ids[g_cpu_count++] = lapic->apic_id;
+                }
             }
         }
 
@@ -254,9 +314,10 @@ void apic_init(void) {
 
     /* 8. Enable the Local APIC software enable bit and set the spurious vector */
     apic_write(LAPIC_SVR_REG, LAPIC_SVR_ENABLE | APIC_SPURIOUS_IRQ);
+
+    klog_printf("CPUs: %u\n", g_cpu_count);
 }
 
-static uint32_t s_ticks_per_ms = 0;
 
 void apic_timer_init(uint32_t target_hz) {
     // tell apic to divide bus clock by 16

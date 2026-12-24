@@ -1,7 +1,9 @@
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 #include <stdio.h>
 #include "sched/process.h"
+#include "cpu/idt.h"
 #include "sched/spinlock.h"
 #include "sched/sched.h"
 #include "fs/vfs.h"
@@ -159,6 +161,7 @@ process_t *process_create() {
     spinlock_irqrestore(&s_sched_lock, flags);
 
     proc->state = PROC_ACTIVE;
+    proc->thread_count = 1;
     proc->heap_start = 0x0000000040000000ULL;
     proc->heap_end = proc->heap_start;
     proc->heap_limit = 0x0000700000000000ULL;
@@ -276,6 +279,7 @@ int64_t sys_fork(syscall_saved_regs_t *regs) {
     child_proc->cwd        = parent_proc->cwd;
     child_proc->parent     = parent_proc;
     child_proc->state      = PROC_ACTIVE;
+    child_proc->thread_count = 1;
     child_proc->exit_status = 0;
     child_proc->pgid       = parent_proc->pgid;
     memcpy(child_proc->comm, parent_proc->comm, sizeof(child_proc->comm));
@@ -293,8 +297,8 @@ int64_t sys_fork(syscall_saved_regs_t *regs) {
 
     /* POSIX: Child inherits signal handlers and blocked mask, pending signals cleared */
     memcpy(child_proc->sig_actions, parent_proc->sig_actions, sizeof(parent_proc->sig_actions));
-    child_proc->sig_blocked = parent_proc->sig_blocked;
-    child_proc->sig_pending = 0;
+    child_thread->sig_blocked = g_current_thread->sig_blocked;
+    child_thread->sig_pending = 0;
 
     /* 3. Clone file descriptors */
     for (int i = 0; i < MAX_FDS; i++) {
@@ -357,6 +361,9 @@ int64_t sys_fork(syscall_saved_regs_t *regs) {
     child_proc->sibling_next = parent_proc->children_head;
     parent_proc->children_head = child_proc;
 
+    child_thread->all_next = g_thread_list_head;
+    g_thread_list_head = child_thread;
+
     queue_push_unlocked(child_thread);
     spinlock_irqrestore(&s_sched_lock, flags);
 
@@ -364,7 +371,27 @@ int64_t sys_fork(syscall_saved_regs_t *regs) {
 }
 
 int64_t sys_exit(int status) {
-    __asm__ volatile("cli");
+    cli();
+
+    process_t *proc = g_current_thread ? g_current_thread->process : NULL;
+    if (proc) {
+        uint64_t flags = spinlock_irqsave(&s_sched_lock);
+        if (proc->thread_count > 1) {
+            proc->thread_count--;
+            spinlock_irqrestore(&s_sched_lock, flags);
+            /* Just terminate this thread; leave process, FDs, and pagemap alive */
+            thread_exit();
+            return 0;
+        }
+        spinlock_irqrestore(&s_sched_lock, flags);
+    }
+
+    /* Last thread exiting: tear down the whole process */
+    return sys_exit_group(status);
+}
+
+int64_t sys_exit_group(int status) {
+    cli();
 
     process_t *proc = g_current_thread ? g_current_thread->process : NULL;
     if (proc) {
@@ -857,8 +884,12 @@ int64_t sys_execve(const char *path, char *const argv[], char *const envp[], sys
     /*
      * 7. POINT OF NO RETURN: Swap process address spaces.
      */
-    vmm_pagemap_t *old_pagemap = proc->pagemap;
 
+    if (proc->thread_count > 1) {
+        sched_kill_other_threads(proc, g_current_thread);
+    }
+
+    vmm_pagemap_t *old_pagemap = proc->pagemap;
     proc->pagemap = new_pagemap;
     g_current_thread->pagemap = new_pagemap;
     g_current_thread->clear_child_tid = NULL;
@@ -926,4 +957,87 @@ cleanup_args:
         if (kargv[i]) kfree(kargv[i]);
     }
     return err_code;
+}
+
+int64_t sys_clone(uint64_t flags, void *child_stack, int *parent_tidptr, int *child_tidptr, uint64_t tls, syscall_saved_regs_t *regs) {
+    /* If not creating a thread, fall back to fork() */
+    if (!(flags & CLONE_VM)) {
+        return sys_fork(regs);
+    }
+
+    if (!g_current_thread || !g_current_thread->process || !regs) {
+        return -EINVAL;
+    }
+
+    process_t *proc = g_current_thread->process;
+
+    thread_t *t = (thread_t *)kmalloc(sizeof(thread_t));
+    if (!t) return -ENOMEM;
+    memset(t, 0, sizeof(thread_t));
+
+    if (kstack_alloc(&t->kstack) != 0) {
+        kfree(t);
+        return -ENOMEM;
+    }
+    memset((void *)t->kstack.base, 0, KERNEL_STACK_SIZE);
+
+    /* Inherit FPU state and share process/pagemap */
+    memcpy(t->fpu_state, g_current_thread->fpu_state, sizeof(t->fpu_state));
+    t->state           = THREAD_READY;
+    t->pagemap         = proc->pagemap;
+    t->process         = proc;
+    t->fs_base         = (flags & CLONE_SETTLS) ? tls : g_current_thread->fs_base;
+    t->clear_child_tid = (flags & CLONE_CHILD_CLEARTID) ? child_tidptr : NULL;
+
+    /* Set up child interrupt frame returning to the exact instruction after syscall */
+    uintptr_t kstack_top = (t->kstack.top & ~0xFULL) - sizeof(interrupt_frame_t);
+    interrupt_frame_t *frame = (interrupt_frame_t *)kstack_top;
+    memset(frame, 0, sizeof(interrupt_frame_t));
+
+    frame->r15    = regs->r15;
+    frame->r14    = regs->r14;
+    frame->r13    = regs->r13;
+    frame->r12    = regs->r12;
+    frame->r11    = regs->rflags | 0x202;
+    frame->r10    = regs->r10;
+    frame->r9     = regs->r9;
+    frame->r8     = regs->r8;
+    frame->rbp    = regs->rbp;
+    frame->rdi    = regs->rdi;
+    frame->rsi    = regs->rsi;
+    frame->rdx    = regs->rdx;
+    frame->rcx    = regs->rip;
+    frame->rbx    = regs->rbx;
+    frame->rax    = 0; /* Child thread returns 0 */
+
+    frame->rip    = regs->rip;
+    frame->cs     = USER_CS_SELECTOR;
+    frame->rflags = regs->rflags | 0x202;
+    frame->rsp    = child_stack ? (uint64_t)child_stack : regs->rsp;
+    frame->ss     = USER_DS_SELECTOR;
+
+    t->rsp = frame;
+
+    uint64_t irq_flags = spinlock_irqsave(&s_sched_lock);
+    uint64_t tid = next_tid++;
+    t->tid = tid;
+    proc->thread_count++;
+    
+    t->all_next = g_thread_list_head;
+    g_thread_list_head = t;
+    
+    t->sig_blocked = g_current_thread->sig_blocked;
+    t->sig_pending = 0;
+    
+    queue_push_unlocked(t);
+    spinlock_irqrestore(&s_sched_lock, irq_flags);
+    
+    if ((flags & CLONE_PARENT_SETTID) && parent_tidptr) {
+        *parent_tidptr = (int)tid;
+    }
+    if ((flags & CLONE_CHILD_SETTID) && child_tidptr) {
+        *child_tidptr = (int)tid;
+    }
+
+    return (int64_t)tid;
 }

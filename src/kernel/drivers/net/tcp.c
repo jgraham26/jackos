@@ -276,8 +276,7 @@ int64_t tcp_connect(socket_t *sock, uint32_t dst_ip, uint16_t dst_port) {
     while (pcb->state == TCP_SYN_SENT) {
         if (pcb->reset) return -ECONNREFUSED;
         if (g_current_thread && g_current_thread->process) {
-            process_t *p = g_current_thread->process;
-            if (p->sig_pending & ~p->sig_blocked) return -EINTR;
+            if (g_current_thread->sig_pending & ~g_current_thread->sig_blocked) return -EINTR;
         }
         __asm__ volatile("sti");
         sched_yield();
@@ -330,9 +329,8 @@ int64_t tcp_send(socket_t *sock, const void *buf, size_t len) {
         spinlock_irqrestore(&sock->lock, flags);
 
         /* Window is full: yield until peer ACKs free up space */
-        if (g_current_thread && g_current_thread->process) {
-            process_t *p = g_current_thread->process;
-            if (p->sig_pending & ~p->sig_blocked) return total_sent ? (int64_t)total_sent : -EINTR;
+        if (g_current_thread) {
+            if (g_current_thread->sig_pending & ~g_current_thread->sig_blocked) return total_sent ? (int64_t)total_sent : -EINTR;
         }
         __asm__ volatile("sti");
         sched_yield();
@@ -368,9 +366,8 @@ int64_t tcp_recv(socket_t *sock, void *buf, size_t len, bool nonblock) {
 
         if (nonblock) return -EAGAIN;
 
-        if (g_current_thread && g_current_thread->process) {
-            process_t *p = g_current_thread->process;
-            if (p->sig_pending & ~p->sig_blocked) return -EINTR;
+        if (g_current_thread) {
+            if (g_current_thread->sig_pending & ~g_current_thread->sig_blocked) return -EINTR;
         }
         __asm__ volatile("sti");
         sched_yield();
