@@ -226,8 +226,10 @@ static int64_t dev_console_read(vfs_file_t *file, void *buf, size_t count) {
             if (g_current_thread && (g_current_thread->sig_pending & ~g_current_thread->sig_blocked)) {
                 return (read_bytes > 0) ? (int64_t)read_bytes : -EINTR;
             }
-            sched_yield();
-            continue;
+            ch = kbd_getchar_blocking();
+            if (ch == -1) {
+                return (read_bytes > 0) ? (int64_t)read_bytes : -EINTR;
+            }
         }
 
         if (ch == '\r' && icrnl) {

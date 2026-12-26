@@ -137,6 +137,7 @@ void *kmalloc(size_t size) {
         return kmalloc(size);
     }
 
+    spinlock_irqrestore(&s_kheap_lock, flags);
     return NULL;
 }
 
@@ -176,10 +177,13 @@ void *krealloc(void *ptr, size_t new_size) {
         return NULL;
     }
 
-    heap_node_t *node = (heap_node_t *)((uintptr_t)ptr - HEADER_SIZE);
     new_size = ALIGN_UP(new_size, HEAP_ALIGNMENT);
 
+    uint64_t flags = spinlock_irqsave(&s_kheap_lock);
+    heap_node_t *node = (heap_node_t *)((uintptr_t)ptr - HEADER_SIZE);
+
     if (node->size >= new_size) {
+        spinlock_irqrestore(&s_kheap_lock, flags);
         return ptr;
     }
 
@@ -191,13 +195,17 @@ void *krealloc(void *ptr, size_t new_size) {
         if (node->next) {
             node->next->prev = node;
         }
+        spinlock_irqrestore(&s_kheap_lock, flags);
         return ptr;
     }
+
+    size_t old_size = node->size;
+    spinlock_irqrestore(&s_kheap_lock, flags);
 
     void *new_ptr = kmalloc(new_size);
     if (!new_ptr) return NULL;
 
-    memcpy(new_ptr, ptr, node->size);
+    memcpy(new_ptr, ptr, old_size);
     kfree(ptr);
     return new_ptr;
 }

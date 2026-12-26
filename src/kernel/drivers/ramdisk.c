@@ -27,7 +27,7 @@ static int ramdisk_write(block_device_t *dev, uint64_t lba, uint32_t count, cons
     return 0;
 }
 
-static const block_device_ops_t s_ramdisk_ops = {
+static const block_device_ops_t s_ramdisk_ops __attribute__((unused)) = {
     .read_blocks  = ramdisk_read,
     .write_blocks = ramdisk_write,
 };

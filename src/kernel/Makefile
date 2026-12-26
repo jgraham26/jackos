@@ -16,7 +16,12 @@ LDFLAGS := -n -T linker.ld -nostdlib -z max-page-size=0x1000 \
            -L../../build/libk -lk $(LIBGCC)
 
 C_SRC   := $(shell find . -type f -name '*.c')
-ASM_SRC := $(shell find . -type f -name '*.asm')
+
+TRAMPOLINE_SRC  := ./cpu/trampoline.asm
+TRAMPOLINE_BIN  := $(BUILD_DIR)/trampoline.bin
+TRAMPOLINE_BLOB := ./cpu/trampoline_blob.asm
+
+ASM_SRC := $(filter-out $(TRAMPOLINE_SRC),$(shell find . -type f -name '*.asm'))
 OBJS    := $(patsubst ./%.c,$(BUILD_DIR)/%.c.o,$(C_SRC)) \
            $(patsubst ./%.asm,$(BUILD_DIR)/%.asm.o,$(ASM_SRC))
 DEPS    := $(OBJS:.o=.d)
@@ -29,6 +34,14 @@ libk:
 	$(MAKE) -C ../libk
 
 $(LIBK): libk
+
+$(TRAMPOLINE_BIN): $(TRAMPOLINE_SRC)
+	@mkdir -p $(dir $@)
+	$(AS) -f bin $< -o $@
+
+$(BUILD_DIR)/cpu/trampoline_blob.asm.o: $(TRAMPOLINE_BLOB) $(TRAMPOLINE_BIN)
+	@mkdir -p $(dir $@)
+	$(AS) $(ASFLAGS) $< -o $@
 
 $(BUILD_DIR)/%.asm.o: %.asm
 	@mkdir -p $(dir $@)

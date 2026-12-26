@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cpu/apic.h"
 #include "stdint.h"
 
 typedef struct {
@@ -17,17 +18,20 @@ typedef struct {
     uint64_t offset;
 } __attribute__((packed)) gdtr_t;
 
-#define GDT_NUM_ENTRIES 7
+#define GDT_NUM_ENTRIES (5 + (MAX_CPUS * 2))
 
 #define KERNEL_CS_SELECTOR 0x08
 #define KERNEL_DS_SELECTOR 0x10
 #define USER_DS_SELECTOR   0x1B  /* (3 * 8) | 3 */
 #define USER_CS_SELECTOR   0x23  /* (4 * 8) | 3 */
-#define TSS_SELECTOR       0x28  /* (5 * 8) */
+#define TSS_BASE_INDEX     5
+#define TSS_SELECTOR_FOR(id) ((uint16_t)((TSS_BASE_INDEX + ((id) * 2)) * 8))
+#define TSS_SELECTOR         TSS_SELECTOR_FOR(0)
 
 extern void load_gdt(gdtr_t*);
 void init_gdt();
 void gdt_set_kernel_stack(uint64_t stack_top);
+void gdt_init_tss_ap(uint32_t cpu_id);
 
 // TSS
 
@@ -60,3 +64,5 @@ void set_tss_descriptor(gdt_t *gdt, int index, uint64_t base, uint32_t limit);
 static inline void load_tss(uint16_t tss_selector) {
     __asm__ volatile("ltr %0" : : "r"(tss_selector));
 }
+
+void gdt_load(void);

@@ -1,4 +1,5 @@
 #include "mem/vmm.h"
+#include "cpu/apic.h"
 #include "mem/pmm.h"
 #include "mem/kheap.h"
 #include "kernel.h"
@@ -9,6 +10,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include "drivers/klog.h"
+#include "sched/spinlock.h"
 
 
 #define EARLY_PT_POOL_ENTRIES 128
@@ -269,6 +271,8 @@ int vmm_unmap_page_ex(vmm_pagemap_t *map, uintptr_t virt, bool free_phys_frame) 
 
 void vmm_unmap_page(vmm_pagemap_t *map, uintptr_t virt) {
     vmm_unmap_page_ex(map, virt, false);
+
+    vmm_tlb_shootdown((uint64_t)map->pml4_phys, virt);
 }
 
 uintptr_t vmm_virt_to_phys(vmm_pagemap_t *map, uintptr_t virt) {
@@ -368,6 +372,8 @@ void vmm_init(void) {
         hcf();
     }
 
+    kernel_pagemap.lock = SPINLOCK_INIT;
+
     /* 2. Higher-half map the kernel binary + early static pool */
     uintptr_t kphys_start = (uintptr_t)_kernel_phys_start & ~(PAGE_SIZE - 1);
     uintptr_t kphys_end   = ((uintptr_t)_kernel_phys_end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
@@ -425,6 +431,7 @@ vmm_pagemap_t* vmm_new_pagemap() {
 
     map->pml4 = pml4_virt;
     map->pml4_phys = pml4_phys;
+    map->lock = SPINLOCK_INIT;
 
     return map;
 }
@@ -473,9 +480,14 @@ pt_entry_t *vmm_get_pte(vmm_pagemap_t *pagemap, uintptr_t virt_addr) {
 vmm_pagemap_t *vmm_clone_pagemap(vmm_pagemap_t *src) {
     if (!src || !src->pml4) return NULL;
 
+    uint64_t flags = spinlock_irqsave(&src->lock);
+
     /* 1. Allocate a clean destination pagemap with shared kernel higher-half (entries 256-511) */
     vmm_pagemap_t *dst = vmm_new_pagemap();
-    if (!dst) return NULL;
+    if (!dst) {
+        spinlock_irqrestore(&src->lock, flags);
+        return NULL;
+    }
 
     /* 2. Traverse only user space: PML4 indices 0 through 255 */
     for (size_t pml4_i = 0; pml4_i < 256; pml4_i++) {
@@ -509,10 +521,11 @@ vmm_pagemap_t *vmm_clone_pagemap(vmm_pagemap_t *src) {
                     uint64_t flags = pde & 0xFFF;
 
                     /* Allocate 512 contiguous 4KiB frames (or huge frame allocator if present) */
-                    uintptr_t dst_phys = pmm_alloc_frame();
+                    uintptr_t dst_phys = pmm_alloc_frames(PAGE_SIZE_2MIB / PAGE_SIZE);
                     if (!dst_phys) {
                         vmm_destroy_pagemap(dst);
                         kfree(dst);
+                        spinlock_irqrestore(&src->lock, flags);
                         return NULL;
                     }
 
@@ -548,6 +561,7 @@ vmm_pagemap_t *vmm_clone_pagemap(vmm_pagemap_t *src) {
                         if (vmm_map_page(dst, virt, src_frame, flags) != 0) {
                             vmm_destroy_pagemap(dst);
                             kfree(dst);
+                            spinlock_irqrestore(&src->lock, flags);
                             return NULL;
                         }
                         continue;
@@ -565,6 +579,7 @@ vmm_pagemap_t *vmm_clone_pagemap(vmm_pagemap_t *src) {
                         pmm_free_frame(src_frame);
                         vmm_destroy_pagemap(dst);
                         kfree(dst);
+                        spinlock_irqrestore(&src->lock, flags);
                         return NULL;
                     }
                 }
@@ -572,9 +587,12 @@ vmm_pagemap_t *vmm_clone_pagemap(vmm_pagemap_t *src) {
         }
     }
 
+    spinlock_irqrestore(&src->lock, flags);
+
     // TLB flush
     if (vmm_read_cr3() == src->pml4_phys) {
         vmm_write_cr3(src->pml4_phys);
+        vmm_tlb_shootdown(src->pml4_phys, 0);
     }
 
     return dst;
@@ -732,4 +750,65 @@ void* vmm_map_mmio(uint64_t phys_addr, size_t size) {
     }
 
     return (void *)(virt_base + page_offset);
+}
+
+void vmm_tlb_shootdown(uint64_t target_cr3, uintptr_t vaddr) {
+    /* 1. Always flush the local core first */
+    if (vaddr == 0) {
+        uint64_t cr3 = vmm_read_cr3();
+        __asm__ volatile("mov %0, %%cr3" :: "r"(cr3) : "memory");
+    } else {
+        vmm_invlpg(vaddr);
+    }
+
+    if (g_cpu_count <= 1) {
+        return;
+    }
+
+    /* 2. Count only OTHER CPUs that have actually finished AP bring-up */
+    uint32_t expected = 0;
+    cpu_local_t *self = percpu_get();
+    for (uint32_t i = 0; i < g_cpu_count; i++) {
+        if (&g_cpus[i] != self && g_cpus[i].started) {
+            expected++;
+        }
+    }
+    if (expected == 0) {
+        return;
+    }
+
+    /* 3. Never spin waiting for IPI acks if IF=0 on this core */
+    uint64_t rflags;
+    __asm__ volatile("pushfq; popq %0" : "=r"(rflags));
+    if (!(rflags & (1ULL << 9))) {
+        return;
+    }
+
+    extern spinlock_t s_tlb_lock;
+    extern volatile uint64_t s_tlb_target_cr3;
+    extern volatile uintptr_t s_tlb_target_vaddr;
+    extern volatile uint32_t s_tlb_acks;
+
+    spinlock_acquire(&s_tlb_lock);
+
+    s_tlb_target_cr3 = target_cr3;
+    s_tlb_target_vaddr = vaddr;
+    __atomic_store_n(&s_tlb_acks, 0, __ATOMIC_RELEASE);
+
+    apic_send_tlb_shootdown();
+
+    /* Bounded spin so a missed IPI prints a diagnostic instead of hanging black */
+    uint64_t spins = 0;
+    while (__atomic_load_n(&s_tlb_acks, __ATOMIC_ACQUIRE) < expected) {
+        __builtin_ia32_pause();
+        if (++spins > 50000000ULL) {
+            klog_printf("[TLB] Timeout waiting for acks: got %u / %u (cr3=%#llx vaddr=%#llx)\n",
+                        s_tlb_acks, expected,
+                        (unsigned long long)target_cr3,
+                        (unsigned long long)vaddr);
+            break;
+        }
+    }
+
+    spinlock_release(&s_tlb_lock);
 }

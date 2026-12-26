@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "cpu/percpu.h"
 #include "drivers/klog.h"
 #include "cpu/syscall.h"
 #include "cpu/apic.h"
@@ -27,7 +28,6 @@
 #include "fs/proc.h"
 #include "drivers/ps2_kbd.h"
 #include "sched/spinlock.h"
-#include "stdbool.h"
 #include "net/socket.h"
 #include "net/tcp.h"
 #include "net/unix_sock.h"
@@ -47,7 +47,7 @@
 #define PAGE_ALIGN_UP(addr)   (((addr) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1))
 #define PAGE_ALIGN_DOWN(addr) ((addr) & ~(PAGE_SIZE - 1))
 
-#define SYSCALL_MAX 320
+#define SYSCALL_MAX 332
 
 extern void syscall_entry();
 extern volatile uint64_t g_ticks;
@@ -639,10 +639,13 @@ uintptr_t sys_brk(uintptr_t new_brk) {
         for (uintptr_t vaddr = new_page_boundary; vaddr < old_page_boundary; vaddr += PAGE_SIZE) {
             pt_entry_t *entry = vmm_get_pte(proc->pagemap, vaddr);
             if (entry && (*entry & PTE_PRESENT)) {
-                pmm_free_frame(*entry & PTE_FRAME_ADDR_MASK);
+                uintptr_t phys = *entry & PTE_FRAME_ADDR_MASK;
+                vmm_unmap_page_ex(proc->pagemap, vaddr, false);
+                if (phys < pmm_get_highest_addr())
+                    pmm_free_frame(phys);
             }
-            vmm_unmap_page(proc->pagemap, vaddr);
         }
+        vmm_tlb_shootdown(proc->pagemap->pml4_phys, 0);
         vma_remove(proc, new_page_boundary, old_page_boundary);
     }
 
@@ -660,6 +663,7 @@ int64_t sys_arch_prctl(int code, uintptr_t addr) {
         if (g_current_thread) {
             g_current_thread->fs_base = addr;
         }
+        percpu_get()->last_fs_base = addr;
         return 0;
 
     case ARCH_GET_FS:
@@ -1049,7 +1053,19 @@ int64_t sys_mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t
         }
     }
 
+    /* Convert POSIX prot flags to x86_64 page table flags */
+    uint64_t pte_flags = PTE_PRESENT | PTE_USER;
+    uint32_t vma_flags = 0;
+    if (prot & PROT_READ)  vma_flags |= VMA_READ;
+    if (prot & PROT_WRITE) {
+        pte_flags |= PTE_WRITABLE;
+        vma_flags |= VMA_WRITE;
+    }
+    if (prot & PROT_EXEC)  vma_flags |= VMA_EXEC;
+    if (flags & MAP_SHARED) vma_flags |= VMA_SHARED;
+
     uintptr_t map_addr = 0;
+    uint64_t lock_flags = spinlock_irqsave(&proc->pagemap->lock);
 
     if (flags & MAP_FIXED) {
         uintptr_t fixed = (uintptr_t)addr;
@@ -1057,22 +1073,21 @@ int64_t sys_mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t
             fixed >= 0x0000800000000000ULL ||
             fixed + aligned_len < fixed ||
             fixed + aligned_len > 0x0000800000000000ULL) {
+            spinlock_irqrestore(&proc->pagemap->lock, lock_flags);
             return -EINVAL;
         }
         map_addr = fixed;
 
-        /* Unmap any existing pages in the fixed range before mapping */
         for (size_t off = 0; off < aligned_len; off += PAGE_SIZE) {
             uintptr_t vaddr = map_addr + off;
             pt_entry_t *existing = vmm_get_pte(proc->pagemap, vaddr);
             if (existing && (*existing & PTE_PRESENT)) {
                 uintptr_t old_phys = *existing & PTE_FRAME_ADDR_MASK;
+                vmm_unmap_page_ex(proc->pagemap, vaddr, false);
                 if (old_phys < pmm_get_highest_addr()) {
                     pmm_free_frame(old_phys);
                 }
-                vmm_unmap_page(proc->pagemap, vaddr);
             }
-            vmm_invlpg(vaddr);
         }
         vma_remove(proc, map_addr, map_addr + aligned_len);
     } else {
@@ -1080,7 +1095,6 @@ int64_t sys_mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t
             proc->mmap_next = MMAP_BASE_ADDR;
         }
 
-        /* Check if user hint is valid, page-aligned, in user space, and completely free */
         bool use_hint = false;
         uintptr_t hint = (uintptr_t)addr;
         if (hint >= MMAP_BASE_ADDR &&
@@ -1105,41 +1119,43 @@ int64_t sys_mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t
         }
     }
 
-    /* Convert POSIX prot flags to x86_64 page table flags */
-    uint64_t pte_flags = PTE_PRESENT | PTE_USER;
-    uint32_t vma_flags = 0;
-    if (prot & PROT_READ)  vma_flags |= VMA_READ;
-    if (prot & PROT_WRITE) {
-        pte_flags |= PTE_WRITABLE;
-        vma_flags |= VMA_WRITE;
-    }
-    if (prot & PROT_EXEC)  vma_flags |= VMA_EXEC;
-    if (flags & MAP_SHARED) vma_flags |= VMA_SHARED;
-
     if (!(flags & MAP_ANONYMOUS)) {
         /* 1. Device / special-node mmap (e.g. /dev/fb0) */
         if (file->node->ops && file->node->ops->mmap) {
             int rc = file->node->ops->mmap(file->node, proc->pagemap, map_addr,
                                            aligned_len, pte_flags, (uint64_t)offset);
-            if (rc < 0) {
-                return rc;
-            }
+            spinlock_irqrestore(&proc->pagemap->lock, lock_flags);
+            if (flags & MAP_FIXED) vmm_tlb_shootdown(proc->pagemap->pml4_phys, 0);
+            if (rc < 0) return rc;
             return (int64_t)map_addr;
         }
 
-        /* 2. Regular file-backed mmap (demand-paged via page fault handler) */
+        /* 2. Regular file-backed mmap */
         if (file->node->flags & VFS_FILE) {
             vma_add_file(proc, map_addr, map_addr + aligned_len, vma_flags,
                          file->node, (uint64_t)offset);
+            if (strcmp(proc->comm, "xterm") == 0) {
+                klog_printf("[MMAP] pid=%llu '%s' -> 0x%llx..0x%llx prot=%d\n",
+                            proc->pid, file->node->name, map_addr, map_addr + aligned_len, prot);
+            }
+            spinlock_irqrestore(&proc->pagemap->lock, lock_flags);
+            if (flags & MAP_FIXED) vmm_tlb_shootdown(proc->pagemap->pml4_phys, 0);
             return (int64_t)map_addr;
         }
 
+        spinlock_irqrestore(&proc->pagemap->lock, lock_flags);
         return -ENODEV;
     }
 
     /* 3. Anonymous memory mapping */
     vma_flags |= VMA_ANON;
     vma_add(proc, map_addr, map_addr + aligned_len, vma_flags);
+    spinlock_irqrestore(&proc->pagemap->lock, lock_flags);
+
+    if (flags & MAP_FIXED) {
+        vmm_tlb_shootdown(proc->pagemap->pml4_phys, 0);
+    }
+
     return (int64_t)map_addr;
 }
 
@@ -1167,16 +1183,19 @@ int64_t sys_munmap(void *addr, size_t length) {
         pt_entry_t *entry = vmm_get_pte(proc->pagemap, vaddr);
         if (entry && (*entry & PTE_PRESENT)) {
             uintptr_t phys = *entry & PTE_FRAME_ADDR_MASK;
-            /* Only return normal RAM frames to PMM (skip MMIO like /dev/fb0) */
+            vmm_unmap_page_ex(proc->pagemap, vaddr, false);
             if (phys < highest_ram) {
                 pmm_free_frame(phys);
             }
-            vmm_unmap_page(proc->pagemap, vaddr);
-            vmm_invlpg(vaddr);
         }
     }
+    vmm_tlb_shootdown(proc->pagemap->pml4_phys, 0);
+
+    uint64_t pm_flags = spinlock_irqsave(&proc->pagemap->lock);
 
     vma_remove(proc, start, start + aligned_len);
+
+    spinlock_irqrestore(&proc->pagemap->lock, pm_flags);
 
     return 0;
 }
@@ -1605,8 +1624,16 @@ static int64_t do_poll(struct linux_pollfd *fds, uint64_t nfds, int timeout_ms) 
             return -EINTR;
         }
 
-        sti();
-        sched_yield();
+        if (timeout_ms > 0) {
+            uint64_t elapsed = g_ticks - start_tick;
+            if (elapsed >= (uint64_t)timeout_ms) {
+                return 0;
+            }
+            uint64_t rem = (uint64_t)timeout_ms - elapsed;
+            sleep_ms(rem > 5 ? 5 : (uint32_t)rem);
+        } else {
+            sleep_ms(5);
+        }
     }
 }
 
@@ -2067,6 +2094,11 @@ int64_t sys_mprotect(void *addr, size_t len, int prot) {
     process_t *proc = g_current_thread->process;
     bool writable = (prot & PROT_WRITE) != 0;
 
+    if (strcmp(proc->comm, "xterm") == 0 && start <= 0x1000002af000ULL && end > 0x1000002af000ULL) {
+        klog_printf("[MPROTECT] pid=%llu 0x%llx..0x%llx prot=%d\n",
+                    proc->pid, start, end, prot);
+    }
+
     /* Update existing present PTEs in the range */
     for (uintptr_t vaddr = start; vaddr < end; vaddr += PAGE_SIZE) {
         pt_entry_t *pte = vmm_get_pte(proc->pagemap, vaddr);
@@ -2076,15 +2108,17 @@ int64_t sys_mprotect(void *addr, size_t len, int prot) {
             } else if (!writable) {
                 *pte &= ~PTE_WRITABLE;
             }
-            vmm_invlpg(vaddr);
         }
     }
+    vmm_tlb_shootdown(proc->pagemap->pml4_phys, 0);
 
     /* Update VMA flags for un-faulted pages in this range */
     uint32_t new_vma_perms = 0;
     if (prot & PROT_READ)  new_vma_perms |= VMA_READ;
     if (prot & PROT_WRITE) new_vma_perms |= VMA_WRITE;
     if (prot & PROT_EXEC)  new_vma_perms |= VMA_EXEC;
+
+    uint64_t flags = spinlock_irqsave(&proc->pagemap->lock);
 
     for (uintptr_t vaddr = start; vaddr < end; vaddr += PAGE_SIZE) {
         vma_t *vma = vma_find(proc, vaddr);
@@ -2097,6 +2131,8 @@ int64_t sys_mprotect(void *addr, size_t len, int prot) {
                          vma->file ? (vma->file_offset + (vaddr - vma->start)) : 0);
         }
     }
+
+    spinlock_irqrestore(&proc->pagemap->lock, flags);
 
     return 0;
 }
@@ -2543,8 +2579,16 @@ int64_t sys_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int 
             return -EINTR;
         }
 
-        sti();
-        sched_yield();
+        if (timeout_ms > 0) {
+            uint64_t elapsed = g_ticks - start_tick;
+            if (elapsed >= (uint64_t)timeout_ms) {
+                return 0;
+            }
+            uint64_t rem = (uint64_t)timeout_ms - elapsed;
+            sleep_ms(rem > 5 ? 5 : (uint32_t)rem);
+        } else {
+            sleep_ms(5);
+        }
     }
 }
 
@@ -2675,8 +2719,7 @@ int64_t sys_rt_sigsuspend(const uint64_t *mask, size_t sigsetsize) {
 
     /* Sleep until an unmasked signal arrives */
     while ((g_current_thread->sig_pending & ~g_current_thread->sig_blocked) == 0) {
-        sti();
-        sched_yield();
+        sleep_ms(5);
     }
 
     /* Restore original mask before returning -EINTR */
@@ -2841,6 +2884,16 @@ int64_t sys_tgkill(int tgid, int tid, int sig) {
     return kernel_send_signal_to_thread(t, sig);
 }
 
+int64_t sys_membarrier(int cmd, int flags) {
+    (void)cmd; (void)flags;
+    return -ENOSYS;
+}
+
+int64_t sys_mknod(const char *pathname, uint32_t mode, uint64_t dev) {
+    (void)pathname; (void)mode; (void)dev;
+    return -ENOSYS;
+}
+
 
 // define syscall wrappers
 
@@ -2915,12 +2968,14 @@ DEFINE_SYSCALL2(sys_fchmod, int, uint32_t)
 DEFINE_SYSCALL3(sys_chown, const char *, uint32_t, uint32_t)
 DEFINE_SYSCALL5(sys_select, int, linux_fd_set_t *, linux_fd_set_t *, linux_fd_set_t *, struct linux_timeval *)
 DEFINE_SYSCALL2(sys_chmod, const char *, uint32_t)
+DEFINE_SYSCALL3(sys_mknod, const char *, uint32_t, uint64_t)
 
 /* Memory Management */
 DEFINE_SYSCALL6(sys_mmap,          void *, size_t, int, int, int, int64_t)
 DEFINE_SYSCALL2(sys_munmap,        void *, size_t)
 DEFINE_SYSCALL1(sys_brk,           uintptr_t)
 DEFINE_SYSCALL3(sys_mprotect, void*, size_t, int)
+DEFINE_SYSCALL2(sys_membarrier, int, int)
 
 /* Process, Signals, Credentials & Time */
 DEFINE_SYSCALL_REGS0(sys_fork)
@@ -3089,6 +3144,8 @@ static const syscall_fn_t s_syscall_table[SYSCALL_MAX] = {
     [SYS_GETTID]          = wrap_sys_gettid,
     [SYS_TKILL]           = wrap_sys_tkill,
     [SYS_TGKILL]          = wrap_sys_tgkill,
+    [SYS_MEMBARRIER]      = wrap_sys_membarrier,
+    [SYS_MKNOD]           = wrap_sys_mknod,
 };
 
 int64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, syscall_saved_regs_t *regs) {

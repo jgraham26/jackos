@@ -39,6 +39,8 @@ void apic_write(uint32_t reg, uint32_t val);
 void apic_timer_init(uint32_t target_hz);
 
 extern volatile uint64_t g_ticks;
+extern uint32_t g_cpu_count;
+extern uint8_t  g_cpu_apic_ids[];
 
 void sleep_ms(uint32_t ms);
 
@@ -95,3 +97,7 @@ struct madt_lapic {
 } __attribute__((packed));
 
 void ioapic_route_irq(uint8_t irq, uint8_t vector, uint8_t dest_apic_id);
+uint8_t apic_get_id();
+void apic_send_init_sipi(uint8_t dest_apic_id, uint8_t trampoline_page);
+void apic_init_ap(uint32_t target_hz);
+void apic_send_tlb_shootdown(void);

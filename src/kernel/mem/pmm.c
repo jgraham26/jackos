@@ -59,7 +59,7 @@ void pmm_reserve_region(uintptr_t base, size_t size) {
     for (uint64_t frame = start_frame; frame < end_frame && frame < total_frames; frame++) {
         if (!bitmap_test(frame)) {
             bitmap_set(frame);
-            used_frames++;
+            __atomic_fetch_add(&used_frames, 1, __ATOMIC_RELAXED);
         }
     }
 }
@@ -305,9 +305,37 @@ uint64_t pmm_get_highest_addr(void) {
 }
 
 void pmm_free_frames(uintptr_t phys_addr, size_t count) {
+    if (count == 0) return;
+
+    uint64_t start_frame = phys_addr / PAGE_SIZE;
+    uint64_t flags = spinlock_irqsave(&s_pmm_lock);
+
     for (size_t i = 0; i < count; i++) {
-        pmm_free_frame(phys_addr + (i * PAGE_SIZE));
+        uint64_t frame = start_frame + i;
+        if (frame >= total_frames) break;
+
+        if (bitmap_test(frame)) {
+            if (s_refcounts[frame] > 1) {
+                s_refcounts[frame]--;
+                continue;
+            }
+            s_refcounts[frame] = 0;
+            bitmap_clear(frame);
+            used_frames--;
+            if (frame < last_frame_allocated) {
+                last_frame_allocated = frame;
+            }
+        }
     }
+
+    spinlock_irqrestore(&s_pmm_lock, flags);
+}
+
+uint64_t pmm_get_free_frames(void) {
+    uint64_t flags = spinlock_irqsave(&s_pmm_lock);
+    uint64_t free = total_frames - used_frames;
+    spinlock_irqrestore(&s_pmm_lock, flags);
+    return free;
 }
 
 void pmm_dump(void) {
@@ -369,10 +397,6 @@ void pmm_dump(void) {
 
 uint64_t pmm_get_total_frames() {
     return total_frames;
-}
-
-uint64_t pmm_get_free_frames() {
-    return total_frames - used_frames;
 }
 
 void *pmm_alloc_dma_pages(size_t num_pages, uint64_t *out_phys) {

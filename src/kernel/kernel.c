@@ -4,6 +4,7 @@
 #include <string.h>
 #include "cpu/gdt.h"
 #include "cpu/idt.h"
+#include "cpu/smp.h"
 #include "cpu/syscall.h"
 #include "cpu/apic.h"
 #include "cpu/percpu.h"
@@ -139,6 +140,7 @@ void __attribute__((noreturn)) kmain(uintptr_t mb2_phys_addr) {
     percpu_init();
     sched_init();
     apic_timer_init(1000);
+    smp_init();
     rtc_init();
     tsc_init();
 

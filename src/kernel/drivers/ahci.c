@@ -4,6 +4,7 @@
 #include "mem/vmm.h"
 #include "drivers/klog.h"
 #include "io.h"
+#include "sched/spinlock.h"
 #include <stdint.h>
 #include <string.h>
 #include <stdbool.h>
@@ -22,6 +23,7 @@ typedef struct {
     void             *dma_buf_virt;
     uint64_t          total_sectors;
     block_device_t    bdev;
+    spinlock_t        lock;
 } ahci_drive_t;
 
 static ahci_drive_t s_ahci_drive;
@@ -218,6 +220,7 @@ static int ahci_identify(ahci_drive_t *drv) {
 /* --- Block Device Interface --- */
 
 static int ahci_bdev_read(block_device_t *dev, uint64_t lba, uint32_t count, void *buf) {
+    uint64_t flags = spinlock_irqsave(&s_ahci_drive.lock);
     ahci_drive_t *drv = (ahci_drive_t *)dev->priv;
     uint8_t *dst = (uint8_t *)buf;
     const uint32_t max_chunk_sectors = (DMA_BOUNCE_PAGES * PAGE_SIZE) / 512; /* 128 sectors = 64 KB */
@@ -225,6 +228,7 @@ static int ahci_bdev_read(block_device_t *dev, uint64_t lba, uint32_t count, voi
     while (count > 0) {
         uint32_t chunk = (count > max_chunk_sectors) ? max_chunk_sectors : count;
         if (ahci_port_rw(drv, lba, (uint16_t)chunk, false) != 0) {
+            spinlock_irqrestore(&s_ahci_drive.lock, flags);
             return -1;
         }
         memcpy(dst, drv->dma_buf_virt, chunk * 512U);
@@ -232,10 +236,12 @@ static int ahci_bdev_read(block_device_t *dev, uint64_t lba, uint32_t count, voi
         count -= chunk;
         dst   += chunk * 512U;
     }
+    spinlock_irqrestore(&s_ahci_drive.lock, flags);
     return 0;
 }
 
 static int ahci_bdev_write(block_device_t *dev, uint64_t lba, uint32_t count, const void *buf) {
+    uint64_t flags = spinlock_irqsave(&s_ahci_drive.lock);
     ahci_drive_t *drv = (ahci_drive_t *)dev->priv;
     const uint8_t *src = (const uint8_t *)buf;
     const uint32_t max_chunk_sectors = (DMA_BOUNCE_PAGES * PAGE_SIZE) / 512; /* 128 sectors = 64 KB */
@@ -244,12 +250,14 @@ static int ahci_bdev_write(block_device_t *dev, uint64_t lba, uint32_t count, co
         uint32_t chunk = (count > max_chunk_sectors) ? max_chunk_sectors : count;
         memcpy(drv->dma_buf_virt, src, chunk * 512U);
         if (ahci_port_rw(drv, lba, (uint16_t)chunk, true) != 0) {
+            spinlock_irqrestore(&s_ahci_drive.lock, flags);
             return -1;
         }
         lba   += chunk;
         count -= chunk;
         src   += chunk * 512U;
     }
+    spinlock_irqrestore(&s_ahci_drive.lock, flags);
     return 0;
 }
 
@@ -339,6 +347,7 @@ int ahci_init(void) {
         s_ahci_drive.bdev.total_blocks = s_ahci_drive.total_sectors;
         s_ahci_drive.bdev.ops          = &s_ahci_ops;
         s_ahci_drive.bdev.priv         = &s_ahci_drive;
+        s_ahci_drive.lock              = SPINLOCK_INIT;
 
         bdev_register(&s_ahci_drive.bdev);
         s_ahci_initialized = true;

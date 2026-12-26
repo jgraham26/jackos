@@ -10,9 +10,6 @@ load_gdt:
     mov ds, ax
     mov es, ax
     mov ss, ax
-    xor eax, eax
-    mov fs, ax
-    mov gs, ax
 
     push 0x08
     lea rax, [rel .reload_cs]

@@ -111,18 +111,6 @@ static const vfs_ops_t s_urandom_ops = {
     .write = urandom_write,
 };
 
-static vfs_node_t *create_rng_node(const char *name, uint64_t inode) {
-    vfs_node_t *node = (vfs_node_t *)kmalloc(sizeof(vfs_node_t));
-    if (!node) return NULL;
-    memset(node, 0, sizeof(vfs_node_t));
-
-    strcpy(node->name, name);
-    node->flags = VFS_CHARDEVICE;
-    node->inode = inode; /* Major 1, minor 8 (random) / 9 (urandom) */
-    node->ops   = &s_urandom_ops;
-    return node;
-}
-
 void urandom_init(void) {
     uint64_t seed = rdtsc_now() ^ (g_ticks * 0x9e3779b97f4a7c15ULL);
     if (cpu_has_rdrand()) {

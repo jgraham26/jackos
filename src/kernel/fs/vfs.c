@@ -480,95 +480,6 @@ void *vfs_read_entire_file(const char *path, size_t *out_size) {
     return buf;
 }
 
-/* --- Block Device Node File Operations --- */
-
-static int64_t bdev_node_read(vfs_file_t *file, void *buf, size_t count) {
-    if (!file || !file->node || !file->node->priv || !buf || count == 0) return 0;
-
-    block_device_t *bdev = (block_device_t *)file->node->priv;
-    size_t bsize = bdev->block_size;
-    if (bsize == 0) return -1;
-
-    uint64_t start_lba = file->offset / bsize;
-    size_t offset_in_block = file->offset % bsize;
-    size_t bytes_read = 0;
-
-    uint8_t *temp_block = (uint8_t *)kmalloc(bsize);
-    if (!temp_block) return -1;
-
-    uint8_t *dest = (uint8_t *)buf;
-
-    while (bytes_read < count) {
-        if (bdev_read(bdev, start_lba, 1, temp_block) != 0) {
-            kfree(temp_block);
-            return bytes_read > 0 ? (int64_t)bytes_read : -1;
-        }
-
-        size_t to_copy = bsize - offset_in_block;
-        if (to_copy > (count - bytes_read)) {
-            to_copy = count - bytes_read;
-        }
-
-        memcpy(dest + bytes_read, temp_block + offset_in_block, to_copy);
-        bytes_read += to_copy;
-        file->offset += to_copy;
-
-        offset_in_block = 0;
-        start_lba++;
-    }
-
-    kfree(temp_block);
-    return (int64_t)bytes_read;
-}
-
-static int64_t bdev_node_write(vfs_file_t *file, const void *buf, size_t count) {
-    if (!file || !file->node || !file->node->priv || !buf || count == 0) return 0;
-
-    block_device_t *bdev = (block_device_t *)file->node->priv;
-    size_t bsize = bdev->block_size;
-    if (bsize == 0) return -1;
-
-    uint64_t start_lba = file->offset / bsize;
-    size_t offset_in_block = file->offset % bsize;
-    size_t bytes_written = 0;
-
-    uint8_t *temp_block = (uint8_t *)kmalloc(bsize);
-    if (!temp_block) return -1;
-
-    const uint8_t *src = (const uint8_t *)buf;
-
-    while (bytes_written < count) {
-        size_t to_copy = bsize - offset_in_block;
-        if (to_copy > (count - bytes_written)) {
-            to_copy = count - bytes_written;
-        }
-
-        /* Read-modify-write if partial block */
-        if (offset_in_block != 0 || to_copy < bsize) {
-            if (bdev_read(bdev, start_lba, 1, temp_block) != 0) {
-                kfree(temp_block);
-                return bytes_written > 0 ? (int64_t)bytes_written : -1;
-            }
-        }
-
-        memcpy(temp_block + offset_in_block, src + bytes_written, to_copy);
-
-        if (bdev_write(bdev, start_lba, 1, temp_block) != 0) {
-            kfree(temp_block);
-            return bytes_written > 0 ? (int64_t)bytes_written : -1;
-        }
-
-        bytes_written += to_copy;
-        file->offset += to_copy;
-
-        offset_in_block = 0;
-        start_lba++;
-    }
-
-    kfree(temp_block);
-    return (int64_t)bytes_written;
-}
-
 vfs_node_t *vfs_create(const char *path, uint32_t mode) {
     if (!path || path[0] == '\0') return NULL;
 
@@ -854,17 +765,6 @@ int vfs_umount(const char *path) {
 
     return 0;
 }
-
-static const vfs_ops_t s_bdev_node_ops = {
-    .open    = NULL,
-    .close   = NULL,
-    .read    = bdev_node_read,
-    .write   = bdev_node_write,
-    .lookup  = NULL,
-    .readdir = NULL,
-    .create  = NULL,
-    .mkdir   = NULL,
-};
 
 int vfs_link(const char *oldpath, const char *newpath) {
     if (!oldpath || !newpath || oldpath[0] == '\0' || newpath[0] == '\0') {

@@ -6,7 +6,7 @@
 #include "sched/process.h"
 #include "cpu/apic.h"
 #include "cpu/signal.h"
-#include "drivers/serial.h"
+#include "cpu/percpu.h"
 #include <stdint.h>
 #include <stdio.h>
 
@@ -24,6 +24,9 @@ static bool s_capslock = false;
 static bool s_extended = false;
 static bool s_ctrl = false; /* Tracks Ctrl state */
 static bool s_raw_mode = false;
+
+extern spinlock_t s_sched_lock;
+static thread_t *s_kbd_waiter = NULL;
 
 int32_t g_console_fg_pgid = 0;
 extern process_t *g_process_list_head;
@@ -69,6 +72,46 @@ static const char kbd_scancode_shift[128] = {
     0, /* Caps Lock */
 };
 
+static void kbd_wake_waiter(void) {
+    uint64_t flags = spinlock_irqsave(&s_kbd_lock);
+    thread_t *t = s_kbd_waiter;
+    s_kbd_waiter = NULL;
+    spinlock_irqrestore(&s_kbd_lock, flags);
+
+    if (t) {
+        sched_unblock_thread(t);
+    }
+}
+
+int kbd_getchar_blocking() {
+    for (;;) {
+        int ch = kbd_getchar_nonblock();
+        if (ch != -1) {
+            return ch;
+        }
+
+        thread_t *curr = percpu_get()->current_thread;
+        if (curr && (curr->sig_pending & ~curr->sig_blocked)) {
+            return -1;
+        }
+
+        /* Lock ordering: s_kbd_lock -> s_sched_lock */
+        uint64_t kflags = spinlock_irqsave(&s_kbd_lock);
+        if (s_kbd_buf.head != s_kbd_buf.tail) {
+            spinlock_irqrestore(&s_kbd_lock, kflags);
+            continue;
+        }
+
+        uint64_t sflags = spinlock_irqsave(&s_sched_lock);
+        s_kbd_waiter = curr;
+        curr->state = THREAD_BLOCKED;
+        spinlock_irqrestore(&s_sched_lock, sflags);
+        spinlock_irqrestore(&s_kbd_lock, kflags);
+
+        sched_yield();
+    }
+}
+
 static void ring_buffer_push(char c) {
     size_t next = (s_kbd_buf.head + 1) % KBD_BUFFER_SIZE;
     if (next != s_kbd_buf.tail) {
@@ -94,9 +137,7 @@ int kbd_getchar_nonblock(void) {
 
 char kbd_getchar(void) {
     int ch;
-    while ((ch = kbd_getchar_nonblock()) == -1) {
-        sched_yield();
-    }
+    while ((ch = kbd_getchar_blocking()) == -1);
     return (char)ch;
 }
 
@@ -200,6 +241,7 @@ void kbd_irq_handler(void) {
                 ring_buffer_push(*p);
             }
             spinlock_irqrestore(&s_kbd_lock, flags);
+            kbd_wake_waiter();
         }
         return;
     }
@@ -248,6 +290,8 @@ void kbd_irq_handler(void) {
                     kernel_send_signal(newest, SIGINT);
                 }
             }
+
+            kbd_wake_waiter();
             return;
         }
 
@@ -262,6 +306,7 @@ void kbd_irq_handler(void) {
             uint64_t flags = spinlock_irqsave(&s_kbd_lock);
             ring_buffer_push(ch);
             spinlock_irqrestore(&s_kbd_lock, flags);
+            kbd_wake_waiter();
         }
     }
 }

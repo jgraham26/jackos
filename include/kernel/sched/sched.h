@@ -5,10 +5,13 @@
 #include "mem/vmm.h"
 #include "mem/kstack.h"
 #include "sched/process.h"
+#include "cpu/percpu.h"
 
 #define KERNEL_STACK_SIZE (16 * 1024) /* 16 KiB */
 #define USER_STACK_VIRT_TOP 0x00007FFFFFFFE000ULL
 #define USER_CODE_VIRT_ADDR 0x0000000000400000ULL
+
+#define g_current_thread (percpu_get()->current_thread)
 
 typedef enum {
     THREAD_READY,
@@ -65,7 +68,6 @@ int64_t futex_wake(uint32_t *uaddr, int max_wake);
 int64_t sys_futex(uint32_t *uaddr, int futex_op, uint32_t val, const void *timeout, uint32_t *uaddr2, uint32_t val3);
 void sched_kill_other_threads(struct process *proc, thread_t *caller);
 
-extern thread_t* g_current_thread;
 extern thread_t *s_wait_queue_head;
 extern thread_t *s_sleep_queue_head;
 extern thread_t *g_thread_list_head;

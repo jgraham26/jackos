@@ -93,6 +93,7 @@
 #define SYS_GETPGID 121
 #define SYS_GETSID 124
 #define SYS_RT_SIGSUSPEND 130
+#define SYS_MKNOD 133
 #define SYS_SETPRIORITY 141
 #define SYS_ARCH_PRCTL 158
 #define SYS_SYNC 162
@@ -125,6 +126,7 @@
 #define SYS_DUP3  292
 #define SYS_PIPE2 293
 #define SYS_PRLIMIT64 302
+#define SYS_MEMBARRIER 324
 
 #define AT_REMOVEDIR   0x200
 

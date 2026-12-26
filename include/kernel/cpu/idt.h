@@ -51,3 +51,4 @@ static inline void cli() {
 
 typedef void (*irq_simple_handler_t)(void);
 void irq_register(uint8_t irq, irq_simple_handler_t handler);
+void idt_load(void);

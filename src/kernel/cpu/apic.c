@@ -4,6 +4,7 @@
 #include <string.h>
 #include "cpu/apic.h"
 #include "boot/bootinfo.h"
+#include "cpu/smp.h"
 #include "mem/vmm.h"
 #include "mem/pmm.h"
 #include "drivers/pit.h"
@@ -409,4 +410,19 @@ void ioapic_route_irq(uint8_t irq, uint8_t vector, uint8_t dest_apic_id) {
     ioapic_write(IOAPIC_REG_REDTBL(redtbl_index) + 1, high_word);
     klog_printf("[IOAPIC] irq=%u gsi=%u low=%#x readback=%#x\n",
             irq, gsi, low_word, ioapic_read(IOAPIC_REG_REDTBL(redtbl_index)));
+}
+
+void apic_send_tlb_shootdown(void) {
+    /* Wait for any previous IPI delivery to complete (bit 12: Delivery Status) */
+    apic_wait_icr();
+
+    /* High register is unused when using destination shorthand */
+    apic_write(LAPIC_ICR_HIGH, 0);
+
+    /* Shorthand=0b11 (all excl. self), Trigger=0 (edge), Level=1 (assert),
+       DeliveryMode=000 (fixed), Vector=TLB_SHOOTDOWN_VECTOR */
+    uint32_t icr = (3U << 18) | (1U << 14) | TLB_SHOOTDOWN_VECTOR;
+    apic_write(LAPIC_ICR_LOW, icr);
+
+    apic_wait_icr();
 }

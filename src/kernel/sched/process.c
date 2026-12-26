@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include "sched/process.h"
 #include "cpu/idt.h"
+#include "cpu/percpu.h"
 #include "sched/spinlock.h"
 #include "sched/sched.h"
 #include "fs/vfs.h"
@@ -251,7 +252,9 @@ int64_t sys_fork(syscall_saved_regs_t *regs) {
         return -ENOMEM;
     }
 
+    uint64_t lock_flags = spinlock_irqsave(&child_proc->pagemap->lock);
     child_proc->vma_list = vma_clone_list(parent_proc->vma_list);
+    spinlock_irqrestore(&child_proc->pagemap->lock, lock_flags);
 
     thread_t *child_thread = (thread_t *)kmalloc(sizeof(thread_t));
     if (!child_thread) {
@@ -510,11 +513,7 @@ int64_t sys_wait4(int64_t pid, int *wstatus, int options, void *rusage) {
             }
 
             if (rusage) {
-                linux_rusage_t *ru = (linux_rusage_t *)rusage;
-                ru->ru_utime.tv_sec  = (int64_t)(total_utime_ns / 1000000000ULL);
-                ru->ru_utime.tv_usec = (int64_t)((total_utime_ns % 1000000000ULL) / 1000ULL);
-                ru->ru_stime.tv_sec  = (int64_t)(total_stime_ns / 1000000000ULL);
-                ru->ru_stime.tv_usec = (int64_t)((total_stime_ns % 1000000000ULL) / 1000ULL);
+                fill_rusage_from_ns((linux_rusage_t *)rusage, total_utime_ns, total_stime_ns);
             }
 
             process_destroy(zombie);
@@ -564,12 +563,7 @@ int64_t sys_getrusage(int who, void *rusage) {
         return -EINVAL;
     }
 
-    linux_rusage_t *ru = (linux_rusage_t *)rusage;
-    memset(ru, 0, sizeof(linux_rusage_t));
-    ru->ru_utime.tv_sec  = (int64_t)(u_ns / 1000000000ULL);
-    ru->ru_utime.tv_usec = (int64_t)((u_ns % 1000000000ULL) / 1000ULL);
-    ru->ru_stime.tv_sec  = (int64_t)(s_ns / 1000000000ULL);
-    ru->ru_stime.tv_usec = (int64_t)((s_ns % 1000000000ULL) / 1000ULL);
+    fill_rusage_from_ns((linux_rusage_t *)rusage, u_ns, s_ns);
     return 0;
 }
 
@@ -926,6 +920,7 @@ int64_t sys_execve(const char *path, char *const argv[], char *const envp[], sys
     /* Switch CR3 to new process image and reset FS base */
     vmm_switch_pagemap(new_pagemap);
     wrmsr(0xC0000100, 0);
+    percpu_get()->last_fs_base = 0;
 
     /* Tear down and reclaim old process physical pages */
     vmm_destroy_pagemap(old_pagemap);

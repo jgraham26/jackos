@@ -33,22 +33,13 @@ static void klog_append_unlocked(const char *data, size_t len) {
     }
 }
 
-void klog_puts(const char *str) {
-    if (!str) return;
-
-    /* Mirror to serial console so early boot & crash output is always visible */
-    serial_puts(str);
-
-    uint64_t flags = spinlock_irqsave(&s_klog_lock);
-
+static void klog_write_unlocked(const char *str) {
     const char *p = str;
     while (*p) {
         if (s_at_line_start) {
             uint64_t ms = g_ticks;
             char prefix[32];
-            int plen = snprintf(prefix, sizeof(prefix), "[%5llu.%03llu] ",
-                                (unsigned long long)(ms / 1000ULL),
-                                (unsigned long long)(ms % 1000ULL));
+            int plen = snprintf(prefix, sizeof(prefix), "[%5llu.%.03llu] ", (uint64_t)(ms / 1000ULL), (uint64_t)(ms % 1000ULL));
             if (plen > 0) {
                 klog_append_unlocked(prefix, (size_t)plen);
             }
@@ -66,15 +57,20 @@ void klog_puts(const char *str) {
             break;
         }
     }
+}
 
+void klog_puts(const char *str) {
+    if (!str) return;
+
+    uint64_t flags = spinlock_irqsave(&s_klog_lock);
+    serial_puts(str);
+    klog_write_unlocked(str);
     spinlock_irqrestore(&s_klog_lock, flags);
 }
 
 void klog_putchar(char c) {
-    /* Mirror single character to serial console */
-    write_serial(c);
-
     uint64_t flags = spinlock_irqsave(&s_klog_lock);
+    write_serial(c);
 
     if (s_at_line_start) {
         uint64_t ms = g_ticks;
@@ -97,16 +93,30 @@ void klog_putchar(char c) {
     spinlock_irqrestore(&s_klog_lock, flags);
 }
 
-static void __klog_putchar_int(char c, void* ctx) {
-    (void)ctx;
-    klog_putchar(c);
+struct klog_fmt_ctx {
+    char *buf;
+    size_t len;
+    size_t cap;
+};
+
+static void __klog_buf_putchar(char c, void *ctx_ptr) {
+    struct klog_fmt_ctx *ctx = (struct klog_fmt_ctx *)ctx_ptr;
+    if (ctx->len + 1 < ctx->cap) {
+        ctx->buf[ctx->len++] = c;
+    }
 }
 
 void klog_printf(const char* fmt, ...) {
+    char buf[512];
+    struct klog_fmt_ctx ctx = { .buf = buf, .len = 0, .cap = sizeof(buf) };
+
     va_list args;
     va_start(args, fmt);
-    custom_vcbprintf(__klog_putchar_int, NULL, fmt, args);
+    custom_vcbprintf(__klog_buf_putchar, &ctx, fmt, args);
     va_end(args);
+
+    buf[ctx.len] = '\0';
+    klog_puts(buf);
 }
 
 size_t klog_read_snapshot(char *dst, size_t max_len, size_t *offset) {

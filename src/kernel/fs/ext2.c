@@ -3,13 +3,14 @@
 #include "fs/vfs.h"
 #include "mem/kheap.h"
 #include "drivers/klog.h"
-#include "sched/sched.h"
+#include "sched/spinlock.h"
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
 #include <errno.h>
 
 typedef struct {
+    spinlock_t         lock;
     block_device_t    *bdev;
     ext2_superblock_t  sb;
     uint32_t           block_size;
@@ -256,11 +257,14 @@ static int64_t ext2_readlink(vfs_node_t *node, char *buf, size_t size) {
     uint8_t *block_buf = (uint8_t *)kmalloc(fs->block_size);
     if (!block_buf) return -1;
 
+    uint64_t flags = spinlock_irqsave(&fs->lock);
     uint32_t phys = ext2_get_file_block(fs, &priv->inode, 0);
     if (!phys || ext2_read_block(fs, phys, block_buf) != 0) {
+        spinlock_irqrestore(&fs->lock, flags);
         kfree(block_buf);
         return -1;
     }
+    spinlock_irqrestore(&fs->lock, flags);
 
     if (link_len > fs->block_size) link_len = fs->block_size;
     memcpy(buf, block_buf, link_len);
@@ -333,6 +337,8 @@ static int64_t ext2_node_read(vfs_file_t *file, void *buf, size_t count) {
     uint8_t *dst = (uint8_t *)buf;
     size_t bytes_read = 0;
 
+    uint64_t flags = spinlock_irqsave(&fs->lock);
+
     while (bytes_read < count) {
         uint32_t logical_block = (uint32_t)(file->offset / fs->block_size);
         uint32_t offset_in_block = (uint32_t)(file->offset % fs->block_size);
@@ -357,6 +363,7 @@ static int64_t ext2_node_read(vfs_file_t *file, void *buf, size_t count) {
                 uint64_t lba = (uint64_t)first_phys * fs->sectors_per_block;
                 if (bdev_read(fs->bdev, lba, run_blocks * fs->sectors_per_block, dst + bytes_read) != 0) {
                     if (block_buf) kfree(block_buf);
+                    spinlock_irqrestore(&fs->lock, flags);
                     return bytes_read > 0 ? (int64_t)bytes_read : -EIO;
                 }
 
@@ -368,7 +375,10 @@ static int64_t ext2_node_read(vfs_file_t *file, void *buf, size_t count) {
 
         if (!block_buf) {
             block_buf = (uint8_t *)kmalloc(fs->block_size);
-            if (!block_buf) return bytes_read > 0 ? (int64_t)bytes_read : -ENOMEM;
+            if (!block_buf) {
+                spinlock_irqrestore(&fs->lock, flags);
+                return bytes_read > 0 ? (int64_t)bytes_read : -ENOMEM;
+            } 
         }
 
         size_t to_copy = fs->block_size - offset_in_block;
@@ -387,10 +397,11 @@ static int64_t ext2_node_read(vfs_file_t *file, void *buf, size_t count) {
     }
 
     if (block_buf) kfree(block_buf);
+    spinlock_irqrestore(&fs->lock, flags);
     return (int64_t)bytes_read;
 }
 
-static vfs_node_t *ext2_node_lookup(vfs_node_t *parent, const char *name) {
+static vfs_node_t *ext2_node_lookup_unlocked(vfs_node_t *parent, const char *name) {
     if (!parent || !parent->priv || !name) return NULL;
     ext2_node_priv_t *priv = (ext2_node_priv_t *)parent->priv;
     ext2_fs_t *fs = priv->fs;
@@ -428,6 +439,16 @@ static vfs_node_t *ext2_node_lookup(vfs_node_t *parent, const char *name) {
     return NULL;
 }
 
+static vfs_node_t *ext2_node_lookup(vfs_node_t *parent, const char *name) {
+    if (!parent || !parent->priv || !name) return NULL;
+    ext2_fs_t *fs = ((ext2_node_priv_t *)parent->priv)->fs;
+
+    uint64_t flags = spinlock_irqsave(&fs->lock);
+    vfs_node_t *res = ext2_node_lookup_unlocked(parent, name);
+    spinlock_irqrestore(&fs->lock, flags);
+    return res;
+}
+
 static int ext2_node_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
     if (!dir || !dir->priv || !out) return -1;
     ext2_node_priv_t *priv = (ext2_node_priv_t *)dir->priv;
@@ -439,6 +460,8 @@ static int ext2_node_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out)
     size_t file_size = priv->inode.i_size;
     uint32_t num_blocks = (uint32_t)((file_size + fs->block_size - 1) / fs->block_size);
     uint64_t current_idx = 0;
+
+    uint64_t flags = spinlock_irqsave(&fs->lock);
 
     for (uint32_t b = 0; b < num_blocks; b++) {
         uint32_t phys = ext2_get_file_block(fs, &priv->inode, b);
@@ -465,6 +488,7 @@ static int ext2_node_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out)
                         out->type = VFS_FILE;
                     }
                     kfree(block_buf);
+                    spinlock_irqrestore(&fs->lock, flags);
                     return 0;
                 }
                 current_idx++;
@@ -474,6 +498,7 @@ static int ext2_node_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out)
     }
 
     kfree(block_buf);
+    spinlock_irqrestore(&fs->lock, flags);
     return -1;
 }
 
@@ -503,6 +528,7 @@ vfs_node_t *ext2_mount(block_device_t *bdev) {
     fs->sectors_per_block  = fs->block_size / bdev->block_size;
     fs->inode_size         = (sb->s_rev_level >= 1) ? sb->s_inode_size : 128;
     fs->block_groups_count = (sb->s_blocks_count + sb->s_blocks_per_group - 1) / sb->s_blocks_per_group;
+    fs->lock               = SPINLOCK_INIT;
 
     uint32_t bgdt_block = (fs->block_size == 1024) ? 2 : 1;
     size_t bgdt_bytes = fs->block_groups_count * sizeof(ext2_group_desc_t);
@@ -710,6 +736,8 @@ static int64_t ext2_node_write(vfs_file_t *file, const void *buf, size_t count) 
     uint8_t *block_buf = NULL;
     size_t bytes_written = 0;
 
+    uint64_t flags = spinlock_irqsave(&fs->lock);
+
     while (bytes_written < count) {
         uint32_t logical_block   = (uint32_t)(file->offset / fs->block_size);
         uint32_t offset_in_block = (uint32_t)(file->offset % fs->block_size);
@@ -722,6 +750,7 @@ static int64_t ext2_node_write(vfs_file_t *file, const void *buf, size_t count) 
                 if (block_buf) kfree(block_buf);
                 ext2_flush_metadata(fs);
                 ext2_write_inode(fs, priv->ino, &priv->inode);
+                spinlock_irqrestore(&fs->lock, flags);
                 return bytes_written > 0 ? (int64_t)bytes_written : -ENOSPC;
             }
 
@@ -747,6 +776,7 @@ static int64_t ext2_node_write(vfs_file_t *file, const void *buf, size_t count) 
                 if (block_buf) kfree(block_buf);
                 ext2_flush_metadata(fs);
                 ext2_write_inode(fs, priv->ino, &priv->inode);
+                spinlock_irqrestore(&fs->lock, flags);
                 return bytes_written > 0 ? (int64_t)bytes_written : -ENOMEM;
             }
 
@@ -760,6 +790,7 @@ static int64_t ext2_node_write(vfs_file_t *file, const void *buf, size_t count) 
                 if (block_buf) kfree(block_buf);
                 ext2_flush_metadata(fs);
                 ext2_write_inode(fs, priv->ino, &priv->inode);
+                spinlock_irqrestore(&fs->lock, flags);
                 return bytes_written > 0 ? (int64_t)bytes_written : -EIO;
             }
 
@@ -778,6 +809,7 @@ static int64_t ext2_node_write(vfs_file_t *file, const void *buf, size_t count) 
             block_buf = (uint8_t *)kmalloc(fs->block_size);
             if (!block_buf) {
                 ext2_flush_metadata(fs);
+                spinlock_irqrestore(&fs->lock, flags);
                 return bytes_written > 0 ? (int64_t)bytes_written : -ENOMEM;
             }
         }
@@ -792,6 +824,7 @@ static int64_t ext2_node_write(vfs_file_t *file, const void *buf, size_t count) 
             kfree(block_buf);
             ext2_flush_metadata(fs);
             ext2_write_inode(fs, priv->ino, &priv->inode);
+            spinlock_irqrestore(&fs->lock, flags);
             return bytes_written > 0 ? (int64_t)bytes_written : -ENOSPC;
         }
 
@@ -807,6 +840,7 @@ static int64_t ext2_node_write(vfs_file_t *file, const void *buf, size_t count) 
             kfree(block_buf);
             ext2_flush_metadata(fs);
             ext2_write_inode(fs, priv->ino, &priv->inode);
+            spinlock_irqrestore(&fs->lock, flags);
             return bytes_written > 0 ? (int64_t)bytes_written : -EIO;
         }
 
@@ -822,6 +856,7 @@ static int64_t ext2_node_write(vfs_file_t *file, const void *buf, size_t count) 
     if (block_buf) kfree(block_buf);
     ext2_flush_metadata(fs);
     ext2_write_inode(fs, priv->ino, &priv->inode);
+    spinlock_irqrestore(&fs->lock, flags);
     return (int64_t)bytes_written;
 }
 
@@ -915,8 +950,13 @@ static int ext2_node_symlink(vfs_node_t *parent, const char *name, const char *t
         return -1;
     }
 
+    uint64_t flags = spinlock_irqsave(&fs->lock);
+
     uint32_t ino = ext2_alloc_inode(fs, 0);
-    if (!ino) return -1;
+    if (!ino) {
+        spinlock_irqrestore(&fs->lock, flags);
+        return -1;
+    }
 
     ext2_inode_t new_inode;
     memset(&new_inode, 0, sizeof(ext2_inode_t));
@@ -930,10 +970,16 @@ static int ext2_node_symlink(vfs_node_t *parent, const char *name, const char *t
     } else {
         uint32_t blk = ext2_alloc_block(fs, true);
         ext2_flush_metadata(fs);
-        if (!blk) return -1;
+        if (!blk) {
+            spinlock_irqrestore(&fs->lock, flags);
+            return -1;
+        }
 
         uint8_t *blk_buf = (uint8_t *)kmalloc(fs->block_size);
-        if (!blk_buf) return -1;
+        if (!blk_buf) {
+            spinlock_irqrestore(&fs->lock, flags);
+            return -1;
+        }
 
         memset(blk_buf, 0, fs->block_size);
         memcpy(blk_buf, target, target_len);
@@ -945,14 +991,17 @@ static int ext2_node_symlink(vfs_node_t *parent, const char *name, const char *t
     }
 
     if (ext2_write_inode(fs, ino, &new_inode) != 0) {
+        spinlock_irqrestore(&fs->lock, flags);
         return -1;
     }
 
     if (ext2_add_dir_entry(fs, &parent_priv->inode, parent_priv->ino, ino, name, EXT2_FT_SYMLINK) != 0) {
+        spinlock_irqrestore(&fs->lock, flags);
         return -1;
     }
 
     ext2_write_inode(fs, parent_priv->ino, &parent_priv->inode);
+    spinlock_irqrestore(&fs->lock, flags);
     return 0;
 }
 
@@ -962,8 +1011,13 @@ static vfs_node_t *ext2_node_create(vfs_node_t *parent, const char *name, uint32
     ext2_node_priv_t *parent_priv = (ext2_node_priv_t *)parent->priv;
     ext2_fs_t *fs = parent_priv->fs;
 
+    uint64_t flags = spinlock_irqsave(&fs->lock);
+
     uint32_t ino = ext2_alloc_inode(fs, 0);
-    if (!ino) return NULL;
+    if (!ino) {
+        spinlock_irqrestore(&fs->lock, flags);
+        return NULL;
+    }
 
     ext2_inode_t new_inode;
     memset(&new_inode, 0, sizeof(ext2_inode_t));
@@ -974,6 +1028,7 @@ static vfs_node_t *ext2_node_create(vfs_node_t *parent, const char *name, uint32
     ext2_write_inode(fs, ino, &new_inode);
 
     if (ext2_add_dir_entry(fs, &parent_priv->inode, parent_priv->ino, ino, name, EXT2_FT_REG_FILE) != 0) {
+        spinlock_irqrestore(&fs->lock, flags);
         return NULL;
     }
 
@@ -981,6 +1036,7 @@ static vfs_node_t *ext2_node_create(vfs_node_t *parent, const char *name, uint32
     if (node) {
         node->parent = parent;
     }
+    spinlock_irqrestore(&fs->lock, flags);
     return node;
 }
 
@@ -1194,15 +1250,26 @@ static int ext2_node_mkdir(vfs_node_t *parent, const char *name, uint32_t mode) 
     ext2_node_priv_t *parent_priv = (ext2_node_priv_t *)parent->priv;
     ext2_fs_t *fs = parent_priv->fs;
 
+    uint64_t flags = spinlock_irqsave(&fs->lock);
+
     uint32_t ino = ext2_alloc_inode(fs, 1);
-    if (!ino) return -ENOSPC;
+    if (!ino) {
+        spinlock_irqrestore(&fs->lock, flags);
+        return -ENOSPC;
+    }
 
     uint32_t blk = ext2_alloc_block(fs, true);
     ext2_flush_metadata(fs);
-    if (!blk) return -ENOSPC;
+    if (!blk) {
+        spinlock_irqrestore(&fs->lock, flags);
+        return -ENOSPC;
+    }
 
     uint8_t *dir_buf = (uint8_t *)kmalloc(fs->block_size);
-    if (!dir_buf) return -ENOMEM;
+    if (!dir_buf) {
+        spinlock_irqrestore(&fs->lock, flags);
+        return -ENOMEM;
+    }
     memset(dir_buf, 0, fs->block_size);
 
     ext2_dir_entry_t *dot = (ext2_dir_entry_t *)dir_buf;
@@ -1234,20 +1301,22 @@ static int ext2_node_mkdir(vfs_node_t *parent, const char *name, uint32_t mode) 
     ext2_write_inode(fs, ino, &new_inode);
 
     if (ext2_add_dir_entry(fs, &parent_priv->inode, parent_priv->ino, ino, name, EXT2_FT_DIR) != 0) {
+        spinlock_irqrestore(&fs->lock, flags);
         return -ENOSPC;
     }
 
     parent_priv->inode.i_links_count++;
     ext2_write_inode(fs, parent_priv->ino, &parent_priv->inode);
+    spinlock_irqrestore(&fs->lock, flags);
     return 0;
 }
 
-static int ext2_node_unlink(vfs_node_t *parent, const char *name) {
+static int ext2_node_unlink_unlocked(vfs_node_t *parent, const char *name) {
     if (!parent || !parent->priv || !name) return -EINVAL;
     ext2_node_priv_t *parent_priv = (ext2_node_priv_t *)parent->priv;
     ext2_fs_t *fs = parent_priv->fs;
 
-    vfs_node_t *target = ext2_node_lookup(parent, name);
+    vfs_node_t *target = ext2_node_lookup_unlocked(parent, name);
     if (!target) return -ENOENT;
     if (target->flags & VFS_DIRECTORY) {
         kfree(target->priv);
@@ -1277,12 +1346,22 @@ static int ext2_node_unlink(vfs_node_t *parent, const char *name) {
     return 0;
 }
 
-static int ext2_node_rmdir(vfs_node_t *parent, const char *name) {
+static int ext2_node_unlink(vfs_node_t *parent, const char *name) {
+    if (!parent || !parent->priv || !name) return -EINVAL;
+    ext2_fs_t *fs = ((ext2_node_priv_t *)parent->priv)->fs;
+
+    uint64_t flags = spinlock_irqsave(&fs->lock);
+    int res = ext2_node_unlink_unlocked(parent, name);
+    spinlock_irqrestore(&fs->lock, flags);
+    return res;
+}
+
+static int ext2_node_rmdir_unlocked(vfs_node_t *parent, const char *name) {
     if (!parent || !parent->priv || !name) return -EINVAL;
     ext2_node_priv_t *parent_priv = (ext2_node_priv_t *)parent->priv;
     ext2_fs_t *fs = parent_priv->fs;
 
-    vfs_node_t *target = ext2_node_lookup(parent, name);
+    vfs_node_t *target = ext2_node_lookup_unlocked(parent, name);
     if (!target) return -ENOENT;
     if (!(target->flags & VFS_DIRECTORY)) {
         kfree(target->priv);
@@ -1312,15 +1391,29 @@ static int ext2_node_rmdir(vfs_node_t *parent, const char *name) {
     return 0;
 }
 
-static int ext2_node_rename(vfs_node_t *old_parent, const char *old_name,
-                            vfs_node_t *new_parent, const char *new_name) {
+static int ext2_node_rmdir(vfs_node_t *parent, const char *name) {
+    if (!parent || !parent->priv || !name) return -EINVAL;
+    ext2_fs_t *fs = ((ext2_node_priv_t *)parent->priv)->fs;
+
+    uint64_t flags = spinlock_irqsave(&fs->lock);
+    int res = ext2_node_rmdir_unlocked(parent, name);
+    spinlock_irqrestore(&fs->lock, flags);
+    return res;
+}
+
+static int ext2_node_rename(vfs_node_t *old_parent, const char *old_name, vfs_node_t *new_parent, const char *new_name) {
     if (!old_parent || !old_parent->priv || !new_parent || !new_parent->priv) return -EINVAL;
     ext2_node_priv_t *old_ppriv = (ext2_node_priv_t *)old_parent->priv;
     ext2_node_priv_t *new_ppriv = (ext2_node_priv_t *)new_parent->priv;
     ext2_fs_t *fs = old_ppriv->fs;
 
-    vfs_node_t *src = ext2_node_lookup(old_parent, old_name);
-    if (!src) return -ENOENT;
+    uint64_t flags = spinlock_irqsave(&fs->lock);
+
+    vfs_node_t *src = ext2_node_lookup_unlocked(old_parent, old_name);
+    if (!src) {
+        spinlock_irqrestore(&fs->lock, flags);
+        return -ENOENT;
+    }
 
     ext2_node_priv_t *src_priv = (ext2_node_priv_t *)src->priv;
     uint32_t src_ino = src_priv->ino;
@@ -1331,24 +1424,35 @@ static int ext2_node_rename(vfs_node_t *old_parent, const char *old_name,
     kfree(src);
 
     if (old_ppriv->ino == new_ppriv->ino && strcmp(old_name, new_name) == 0) {
+        spinlock_irqrestore(&fs->lock, flags);
         return 0;
     }
 
-    vfs_node_t *dst = ext2_node_lookup(new_parent, new_name);
+    vfs_node_t *dst = ext2_node_lookup_unlocked(new_parent, new_name);
     if (dst) {
         bool dst_is_dir = (dst->flags & VFS_DIRECTORY) != 0;
         kfree(dst->priv);
         kfree(dst);
 
-        if (src_is_dir && !dst_is_dir) return -ENOTDIR;
-        if (!src_is_dir && dst_is_dir) return -EISDIR;
+        if (src_is_dir && !dst_is_dir) {
+            spinlock_irqrestore(&fs->lock, flags);
+            return -ENOTDIR;
+        }
+        if (!src_is_dir && dst_is_dir) {
+            spinlock_irqrestore(&fs->lock, flags);
+            return -EISDIR;
+        }
 
-        int rm_err = dst_is_dir ? ext2_node_rmdir(new_parent, new_name)
-                                : ext2_node_unlink(new_parent, new_name);
-        if (rm_err != 0) return rm_err;
+        int rm_err = dst_is_dir ? ext2_node_rmdir_unlocked(new_parent, new_name)
+                                : ext2_node_unlink_unlocked(new_parent, new_name);
+        if (rm_err != 0) {
+            spinlock_irqrestore(&fs->lock, flags);
+            return rm_err;
+        }
     }
 
     if (ext2_add_dir_entry(fs, &new_ppriv->inode, new_ppriv->ino, src_ino, new_name, file_type) != 0) {
+        spinlock_irqrestore(&fs->lock, flags);
         return -ENOSPC;
     }
     ext2_write_inode(fs, new_ppriv->ino, &new_ppriv->inode);
@@ -1376,6 +1480,7 @@ static int ext2_node_rename(vfs_node_t *old_parent, const char *old_name,
         ext2_write_inode(fs, new_ppriv->ino, &new_ppriv->inode);
     }
 
+    spinlock_irqrestore(&fs->lock, flags);
     return 0;
 }
 
@@ -1386,6 +1491,8 @@ static int ext2_node_truncate(vfs_node_t *node, uint64_t length) {
     ext2_node_priv_t *priv = (ext2_node_priv_t *)node->priv;
     ext2_fs_t *fs = priv->fs;
 
+    uint64_t flags = spinlock_irqsave(&fs->lock);
+
     if (length == 0) {
         ext2_free_inode_data_blocks(fs, &priv->inode);
     }
@@ -1393,6 +1500,8 @@ static int ext2_node_truncate(vfs_node_t *node, uint64_t length) {
     priv->inode.i_size = (uint32_t)length;
     node->size = length;
     ext2_write_inode(fs, priv->ino, &priv->inode);
+
+    spinlock_irqrestore(&fs->lock, flags);
     return 0;
 }
 
@@ -1404,7 +1513,6 @@ static int ext2_node_link(vfs_node_t *parent, const char *name, vfs_node_t *targ
         return -EPERM;
     }
 
-    /* Reject cross-device links (target must belong to the same ext2_fs_t) */
     ext2_node_priv_t *ppriv = (ext2_node_priv_t *)parent->priv;
     ext2_node_priv_t *tpriv = (ext2_node_priv_t *)target->priv;
     if (ppriv->fs != tpriv->fs) {
@@ -1412,16 +1520,18 @@ static int ext2_node_link(vfs_node_t *parent, const char *name, vfs_node_t *targ
     }
 
     ext2_fs_t *fs = ppriv->fs;
+    uint64_t flags = spinlock_irqsave(&fs->lock);
 
-    /* Re-read target inode from disk so i_links_count is authoritative */
     ext2_inode_t target_inode;
     if (ext2_read_inode(fs, tpriv->ino, &target_inode) != 0) {
+        spinlock_irqrestore(&fs->lock, flags);
         return -EIO;
     }
 
     uint8_t file_type = (target->flags & VFS_SYMLINK) ? EXT2_FT_SYMLINK : EXT2_FT_REG_FILE;
 
     if (ext2_add_dir_entry(fs, &ppriv->inode, ppriv->ino, tpriv->ino, name, file_type) != 0) {
+        spinlock_irqrestore(&fs->lock, flags);
         return -ENOSPC;
     }
 
@@ -1430,6 +1540,7 @@ static int ext2_node_link(vfs_node_t *parent, const char *name, vfs_node_t *targ
     tpriv->inode = target_inode;
 
     ext2_write_inode(fs, ppriv->ino, &ppriv->inode);
+    spinlock_irqrestore(&fs->lock, flags);
     return 0;
 }
 

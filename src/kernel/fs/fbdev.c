@@ -133,8 +133,9 @@ void fbdev_init(void) {
     s_fb_size   = (size_t)s_fb_pitch * (size_t)s_fb_height;
     s_fb_virt   = (uint8_t *)hhdm_physical_to_virtual(s_fb_phys);
 
-    klog_printf("[FBDEV] %ux%u pitch=%u bpp=%u size=%zu phys=%#lx\n",
-            s_fb_width, s_fb_height, s_fb_pitch, s_fb_bpp, s_fb_size, s_fb_phys);
+    klog_printf("[FBDEV] %ux%u pitch=%u bpp=%u size=%llu phys=%#llx\n",
+            s_fb_width, s_fb_height, s_fb_pitch, s_fb_bpp,
+            (unsigned long long)s_fb_size, (unsigned long long)s_fb_phys);
 
     devfs_register_device("fb0", &s_fbdev_ops, NULL); /* Or add to your devfs device list */
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "sched/spinlock.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -54,6 +55,7 @@ typedef struct page_table {
 typedef struct vmm_pagemap {
     page_table_t* pml4;
     uintptr_t pml4_phys;
+    spinlock_t lock;
 } vmm_pagemap_t;
 
 void vmm_init(void);
@@ -101,3 +103,4 @@ void   vma_remove(struct process *proc, uintptr_t start, uintptr_t end);
 vma_t *vma_clone_list(vma_t *src_head);
 void   vma_free_list(vma_t *head);
 void *vmm_map_mmio(uint64_t phys_addr, size_t size);
+void vmm_tlb_shootdown(uint64_t target_cr3, uintptr_t vaddr);

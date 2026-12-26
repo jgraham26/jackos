@@ -68,6 +68,12 @@ isr_129:
     push dword 129
     jmp common_isr_stub
 
+global isr_253
+isr_253:
+    push 0
+    push dword 253
+    jmp common_isr_stub
+
 %assign i 32
 %rep 16
     ISR_NOERR i

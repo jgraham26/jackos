@@ -59,9 +59,9 @@ typedef struct vfs_node {
     char         name[VFS_MAX_NAME];
     uint32_t     flags;
     size_t       size;
-    uint32_t     inode;
-    vfs_ops_t   *ops;
-    void        *device_data;
+    uint32_t         inode;
+    const vfs_ops_t *ops;
+    void            *device_data;
 
     struct vfs_node *parent;      /* Parent directory (NULL or self for root) */
     struct vfs_node *mount_point;

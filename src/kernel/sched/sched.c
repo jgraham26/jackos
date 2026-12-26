@@ -19,23 +19,20 @@
 #include "cpu/syscall.h"
 #include "drivers/klog.h"
 #include "cpu/percpu.h"
+#include "stddef.h"
 
 #define MSR_FS_BASE 0xC0000100
 
 extern void sched_switch_to_frame(interrupt_frame_t *frame);
 
-static thread_t *ready_queue_head = NULL;
+static thread_t *volatile ready_queue_head = NULL;
 static thread_t *ready_queue_tail = NULL;
 thread_t *s_wait_queue_head = NULL;
-thread_t *g_current_thread = NULL;
 uint64_t next_tid = 1;
 static thread_t *s_dead_threads_head = NULL;
 thread_t *s_sleep_queue_head = NULL;
 
-static uint64_t s_last_fs_base = 0;
 static uint64_t s_last_itimer_tick = 0;
-
-static thread_t *idle_thread = NULL;
 
 spinlock_t s_sched_lock = SPINLOCK_INIT;
 thread_t *g_thread_list_head = NULL;
@@ -46,7 +43,11 @@ thread_t *s_futex_queue_head = NULL;
 
 void __attribute__((noreturn)) idle(void) {
     while (1) {
-        if (ready_queue_head != NULL) {
+        cli();
+        cpu_local_t *cpu = percpu_get();
+        if (ready_queue_head != NULL ||
+            (cpu->prev_to_requeue != NULL && cpu->prev_to_requeue->state == THREAD_READY)) {
+            sti();
             sched_yield();
             continue;
         }
@@ -117,13 +118,15 @@ void sleep_ms(uint32_t ms) {
         return;
     }
 
+    cpu_local_t *cpu = percpu_get();
+
     uint64_t flags = spinlock_irqsave(&s_sched_lock);
 
-    g_current_thread->wake_tick = g_ticks + ms;
-    g_current_thread->state = THREAD_BLOCKED;
+    cpu->current_thread->wake_tick = g_ticks + ms;
+    cpu->current_thread->state = THREAD_BLOCKED;
 
-    g_current_thread->sleep_next = s_sleep_queue_head;
-    s_sleep_queue_head = g_current_thread;
+    cpu->current_thread->sleep_next = s_sleep_queue_head;
+    s_sleep_queue_head = cpu->current_thread;
 
     spinlock_irqrestore(&s_sched_lock, flags);
 
@@ -140,7 +143,7 @@ static void sched_reap_dead_threads(void) {
     while (curr) {
         thread_t *next = curr->zombie_next;
         /* Never free the stack if it happens to be the currently executing one */
-        if (curr != g_current_thread) {
+        if (curr != percpu_get()->current_thread) {
             if (curr->kstack.base) {
                 kstack_free(&curr->kstack);
             }
@@ -175,18 +178,20 @@ void sched_unblock_thread(thread_t *t) {
 void thread_exit(void) {
     cli();
 
-    if (g_current_thread->clear_child_tid && g_current_thread->pagemap) {
-        if (vmm_read_cr3() == g_current_thread->pagemap->pml4_phys) {
-            int *ctid = g_current_thread->clear_child_tid;
+    cpu_local_t *cpu = percpu_get();
+
+    if (cpu->current_thread->clear_child_tid && cpu->current_thread->pagemap) {
+        if (vmm_read_cr3() == cpu->current_thread->pagemap->pml4_phys) {
+            int *ctid = cpu->current_thread->clear_child_tid;
             *ctid = 0;
             futex_wake((uint32_t *)ctid, 1);
         }
-        g_current_thread->clear_child_tid = NULL;
+        cpu->current_thread->clear_child_tid = NULL;
     }
 
     uint64_t flags = spinlock_irqsave(&s_sched_lock);
 
-    thread_t *dead_thread = g_current_thread;
+    thread_t *dead_thread = cpu->current_thread;
     if (dead_thread->process) {
         sched_account_cpu_time(dead_thread->process, false);
     }
@@ -203,27 +208,34 @@ void thread_exit(void) {
     }
 
     /* Enqueue to dead list for deferred reaping */
-    dead_thread->zombie_next = s_dead_threads_head;
-    s_dead_threads_head = dead_thread;
-    g_current_thread = NULL;
+    if (cpu->prev_dead) {
+        cpu->prev_dead->zombie_next = s_dead_threads_head;
+        s_dead_threads_head = cpu->prev_dead;
+    }
+    cpu->prev_dead = dead_thread;
+    cpu->current_thread = NULL;
 
     /* Dequeue next ready thread, or fall back to idle */
     thread_t *next = queue_pop_unlocked();
     if (!next) {
-        next = idle_thread;
+        next = cpu->idle_thread;
     }
 
     next->state = THREAD_RUNNING;
-    g_current_thread = next;
+    cpu->current_thread = next;
 
     /* Release lock BEFORE switching stacks */
     spinlock_irqrestore(&s_sched_lock, flags);
 
+    if (next->process && next->kstack.top < 0xFFFF800000000000ULL) {
+        klog_printf("[BAD KSTACK] tid=%llu top=0x%llx\n", next->tid, next->kstack.top);
+        hcf();
+    }
+
     /* Update kernel stack for user interrupts & syscalls */
     if (next->kstack.top) {
         gdt_set_kernel_stack(next->kstack.top);
-        g_bsp_cpu.kernel_rsp = next->kstack.top;
-        g_syscall_kernel_rsp = next->kstack.top;
+        percpu_get()->kernel_rsp = next->kstack.top;
     }
 
     /* Switch address space if necessary */
@@ -232,9 +244,9 @@ void thread_exit(void) {
     }
 
     /* Restore target thread's FPU/SSE state */
-    fpu_restore(g_current_thread->fpu_state);
+    fpu_restore(cpu->current_thread->fpu_state);
     wrmsr(MSR_FS_BASE, next->fs_base);
-    s_last_fs_base = next->fs_base;
+    percpu_get()->last_fs_base = next->fs_base;
 
     sched_switch_to_frame(next->rsp);
 }
@@ -299,17 +311,19 @@ void sched_init(void) {
     boot_thread->state = THREAD_RUNNING;
     boot_thread->pagemap = &kernel_pagemap;
 
-    g_current_thread = boot_thread;
-
-    idle_thread = thread_create(idle, &kernel_pagemap);
+    cpu_local_t *cpu = percpu_get();
+    cpu->current_thread = boot_thread;
+    cpu->idle_thread = thread_create(idle, &kernel_pagemap);
 }
 
 interrupt_frame_t *sched_schedule(interrupt_frame_t *current_frame) {
-    if (!g_current_thread) {
+    cpu_local_t *cpu = percpu_get();
+
+    if (!cpu->current_thread) {
         return current_frame;
     }
 
-    thread_t *prev_thread = g_current_thread;
+    thread_t *prev_thread = cpu->current_thread;
 
     if (prev_thread->process) {
         bool from_user = (current_frame->cs & 0x03) == 0x03;
@@ -320,29 +334,52 @@ interrupt_frame_t *sched_schedule(interrupt_frame_t *current_frame) {
 
     uint64_t flags = spinlock_irqsave(&s_sched_lock);
 
+    /* 0. Safe now: we are no longer on prev_to_requeue's stack */
+    if (cpu->prev_to_requeue) {
+        if (cpu->prev_to_requeue->state == THREAD_READY) {
+            queue_push_unlocked(cpu->prev_to_requeue);
+        }
+        cpu->prev_to_requeue = NULL;
+    }
+
     /* 1. Wake any expired sleeping threads */
     if (s_sleep_queue_head) {
         sched_wake_sleeping_threads_unlocked();
     }
 
-    /* 2. Handle outgoing thread state */
-    if (prev_thread->state == THREAD_RUNNING && prev_thread != idle_thread) {
-        prev_thread->state = THREAD_READY;
-        queue_push_unlocked(prev_thread);
-    } else if (prev_thread->state == THREAD_DEAD) {
-        prev_thread->zombie_next = s_dead_threads_head;
-        s_dead_threads_head = prev_thread;
-        g_current_thread = NULL;
+    if (prev_thread->state != THREAD_DEAD) {
+        fpu_save(prev_thread->fpu_state);
+        prev_thread->fs_base = rdmsr(MSR_FS_BASE);
     }
 
-    /* 3. Pick next ready thread or fallback to idle */
+    /* 2. Pick next ready thread or fallback to idle */
     thread_t *next_thread = queue_pop_unlocked();
     if (!next_thread) {
-        next_thread = idle_thread;
+        next_thread = cpu->idle_thread;
+    }
+
+    /* Fast path: staying on the exact same thread */
+    if (next_thread == prev_thread) {
+        spinlock_irqrestore(&s_sched_lock, flags);
+        return current_frame;
+    }
+
+    /* 3. Handle outgoing thread state */
+    if (prev_thread->state == THREAD_RUNNING && prev_thread != cpu->idle_thread) {
+        prev_thread->state = THREAD_READY;
+        /* Do NOT push to ready_queue yet — another core would stomp prev_thread's kstack */
+        cpu->prev_to_requeue = prev_thread;
+    } else if (prev_thread->state == THREAD_DEAD) {
+        if (cpu->prev_dead) {
+            cpu->prev_dead->zombie_next = s_dead_threads_head;
+            s_dead_threads_head = cpu->prev_dead;
+        }
+        cpu->prev_dead = prev_thread;
+        cpu->current_thread = NULL;
     }
 
     next_thread->state = THREAD_RUNNING;
-    g_current_thread = next_thread;
+    cpu->current_thread = next_thread;
 
     if (next_thread->process) {
         next_thread->process->last_account_ns = tsc_get_monotonic_ns();
@@ -351,7 +388,7 @@ interrupt_frame_t *sched_schedule(interrupt_frame_t *current_frame) {
     spinlock_irqrestore(&s_sched_lock, flags);
 
     /* 4. Check ITIMER_REAL only when the timer tick has actually advanced */
-    if (g_ticks != s_last_itimer_tick) {
+    if (cpu->cpu_id == 0 && g_ticks != s_last_itimer_tick) {
         s_last_itimer_tick = g_ticks;
         uint64_t now_ns = tsc_get_monotonic_ns();
         extern process_t *g_process_list_head;
@@ -369,16 +406,22 @@ interrupt_frame_t *sched_schedule(interrupt_frame_t *current_frame) {
         }
     }
 
+    if (cpu->prev_dead && cpu->prev_dead != cpu->current_thread) {
+        thread_t *reap = cpu->prev_dead;
+        cpu->prev_dead = NULL;
+
+        if (reap->kstack.base) {
+            kstack_free(&reap->kstack);
+        }
+        kfree(reap);
+    }
+
     /* 5. Fast path: if we picked the exact same thread, skip FPU/CR3/MSR/TSS */
     if (next_thread == prev_thread) {
         return current_frame;
     }
 
-    /* 6. Save outgoing FPU & FS_BASE only on an actual switch */
-    if (prev_thread->state != THREAD_DEAD) {
-        fpu_save(prev_thread->fpu_state);
-        prev_thread->fs_base = rdmsr(MSR_FS_BASE);
-    }
+
 
     if (!next_thread->pagemap || next_thread->pagemap->pml4_phys == 0) {
         klog_printf("[SCHED] BUG: tid=%llu proc=%p pagemap=%p pml4=0x%llx\n",
@@ -389,10 +432,14 @@ interrupt_frame_t *sched_schedule(interrupt_frame_t *current_frame) {
         hcf();
     }
 
+    if (next_thread->process && next_thread->kstack.top < 0xFFFF800000000000ULL) {
+        klog_printf("[BAD KSTACK] tid=%llu top=0x%llx\n", next_thread->tid, next_thread->kstack.top);
+        hcf();
+    }
+
     if (next_thread->kstack.top) {
         gdt_set_kernel_stack(next_thread->kstack.top);
-        g_bsp_cpu.kernel_rsp = next_thread->kstack.top;
-        g_syscall_kernel_rsp = next_thread->kstack.top;
+        percpu_get()->kernel_rsp = next_thread->kstack.top;
     }
 
     if (vmm_read_cr3() != next_thread->pagemap->pml4_phys) {
@@ -401,10 +448,8 @@ interrupt_frame_t *sched_schedule(interrupt_frame_t *current_frame) {
 
     fpu_restore(next_thread->fpu_state);
 
-    if (next_thread->fs_base != s_last_fs_base) {
-        wrmsr(MSR_FS_BASE, next_thread->fs_base);
-        s_last_fs_base = next_thread->fs_base;
-    }
+    wrmsr(MSR_FS_BASE, next_thread->fs_base);
+    cpu->last_fs_base = next_thread->fs_base;
 
     if (s_dead_threads_head) {
         sched_reap_dead_threads();
@@ -412,7 +457,7 @@ interrupt_frame_t *sched_schedule(interrupt_frame_t *current_frame) {
 
     if (next_thread->process && (next_thread->rsp->cs & 0x03) == 0x03) {
         process_t *proc = next_thread->process;
-        uint32_t active = g_current_thread->sig_pending & ~g_current_thread->sig_blocked;
+        uint32_t active = cpu->current_thread->sig_pending & ~cpu->current_thread->sig_blocked;
 
         if (active) {
             for (int sig = 1; sig < NSIG; sig++) {
@@ -421,7 +466,7 @@ interrupt_frame_t *sched_schedule(interrupt_frame_t *current_frame) {
                 /* Default action for termination signals */
                 if (proc->sig_actions[sig].sa_handler == SIG_DFL) {
                     if (sig == SIGINT || sig == SIGKILL || sig == SIGTERM || sig == SIGSEGV) {
-                        g_current_thread->sig_pending &= ~(1U << sig);
+                        cpu->current_thread->sig_pending &= ~(1U << sig);
                         sys_exit(128 + sig);
                     }
                 }
@@ -512,7 +557,7 @@ int64_t futex_wake(uint32_t *uaddr, int max_wake) {
 
     while (*curr && woken < max_wake) {
         thread_t *t = *curr;
-        if (t->futex_addr == uaddr && t->pagemap == g_current_thread->pagemap) {
+        if (t->futex_addr == uaddr && t->pagemap == percpu_get()->current_thread->pagemap) {
             klog_printf("[FUTEX] WAKE tid=%llu addr=%p\n", t->tid, uaddr);
             *curr = t->futex_next;
             t->futex_next = NULL;
@@ -538,19 +583,21 @@ int64_t sys_futex(uint32_t *uaddr, int futex_op, uint32_t val,
 
     int op = futex_op & ~FUTEX_PRIVATE_FLAG;
 
+    cpu_local_t *cpu = percpu_get();
+
     if (op == FUTEX_WAIT) {
         uint64_t flags = spinlock_irqsave(&s_sched_lock);
         if (*uaddr != val) {
             spinlock_irqrestore(&s_sched_lock, flags);
             return -EAGAIN;
         }
-        g_current_thread->futex_addr = uaddr;
-        g_current_thread->state = THREAD_BLOCKED;
-        g_current_thread->futex_next = s_futex_queue_head;
-        s_futex_queue_head = g_current_thread;
-        spinlock_irqrestore(&s_sched_lock, flags);
+        cpu->current_thread->futex_addr = uaddr;
+        cpu->current_thread->state = THREAD_BLOCKED;
+        cpu->current_thread->futex_next = s_futex_queue_head;
+        s_futex_queue_head = cpu->current_thread;
+        spinlock_irqrestore(&s_sched_lock, flags);   // <--- (1) lock released!
 
-        sched_yield();
+        sched_yield();                               // <--- (2) thread is STILL on this CPU's kstack!
         return 0;
     }
 
@@ -570,19 +617,27 @@ void sched_kill_other_threads(process_t *proc, thread_t *caller) {
         thread_t *next = t->all_next;
         if (t->process == proc && t != caller && t->state != THREAD_DEAD) {
             /* Remove from ready queue if present */
-            thread_t **rq = &ready_queue_head;
-            thread_t *prev = NULL;
-            while (*rq) {
-                if (*rq == t) {
-                    *rq = t->next;
-                    if (ready_queue_tail == t) {
-                        ready_queue_tail = prev;
-                    }
-                    t->next = NULL;
-                    break;
+            if (ready_queue_head == t) {
+                ready_queue_head = t->next;
+                if (ready_queue_tail == t) {
+                    ready_queue_tail = NULL;
                 }
-                prev = *rq;
-                rq = &(*rq)->next;
+                t->next = NULL;
+            } else if (ready_queue_head != NULL) {
+                thread_t *prev = ready_queue_head;
+                thread_t *curr = ready_queue_head->next;
+                while (curr) {
+                    if (curr == t) {
+                        prev->next = t->next;
+                        if (ready_queue_tail == t) {
+                            ready_queue_tail = prev;
+                        }
+                        t->next = NULL;
+                        break;
+                    }
+                    prev = curr;
+                    curr = curr->next;
+                }
             }
 
             /* Remove from sleep, futex, and wait queues */
